@@ -93,7 +93,7 @@ Items not yet scheduled:
 
 - Next release must be a minor bump (0.5.0): public `Error` variants `ServiceUnavailable`, `NotSubscribed`, `ChannelFull` were removed (never constructed); downstream matches naming them stop compiling
 - Confirm first GitHub CI run after the Node 24 action bump (checkout/upload-artifact/setup-python@v7) is green and still publishes `coverage-report`, `requirement-coverage`, `mutants-diff` artifacts
-- Mutation job: a test hung by a mutant turns it into TIMEOUT even when another test already failed, because nextest's fail-fast waits for running tests. Evaluate running the mutation tests with `--max-fail 1:immediate` (e.g. a nextest profile used via `additional_cargo_test_args` in `.cargo/mutants.toml`); if the failing test reliably gets a test thread before hung ones occupy all of them, the `ConnectionReceiver::recv` `exclude_re` entry could go
+- Mutation job: cargo-mutants now runs nextest with the `mutants` profile (`.config/nextest.toml`: hung tests terminated after 2 × 20 s, run stops at the first failure), so a mutant that hangs tests counts as caught. Check with `cargo mutants` whether the `ConnectionReceiver::recv` `exclude_re` entry in `.cargo/mutants.toml` (its comment still assumes nextest waits for running tests) can go
 - `build.rs` emits `rerun-if-changed=.git/HEAD`; in a git worktree `.git` is a file, the path never exists and cargo reruns the build script and recompiles `recentip` on every invocation (also makes local `cargo mutants --timeout 60` report TIMEOUT). Resolve the real HEAD path (e.g. `git rev-parse --git-path HEAD`) or drop the line
 - `handle_subscribe_nack` (`src/runtime/sd.rs`) ends with `subs.retain(|s| s.eventgroup_id != entry.eventgroup_id)`: a NACK for one subscription of an eventgroup also removes other, already ACKed subscriptions of that eventgroup, without StopSubscribe. Restrict it to the NACKed subscription ids
 - A subscribe future cancelled before its ACK leaves its `ClientSubscription` entries (closed `events_tx`) in `state.subscriptions` until the next UDP subscribe (`unsubscribe_abandoned_udp_subscriptions` in `handle_subscribe_udp`); TCP entries are never cleaned up. Until then the service counts as "already subscribed" and offer-triggered renewals keep re-subscribing. Clean them up promptly (ACK handler / renewal path) for both transports
@@ -151,7 +151,7 @@ Items not yet scheduled:
 
 | Category | Status |
 |----------|--------|
-| **Total tests** | 603 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
+| **Total tests** | 693 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
 | **Ignored (stubs)** | 9 TP tests, needs implementation |
 | **Ignored (design choice)** | 1 test (`subscribe_to_unknown_eventgroup_should_nack`) |
 | **Ignored (network)** | 1 test (`udp_events_real_network`) |
