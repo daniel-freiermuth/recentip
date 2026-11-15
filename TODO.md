@@ -82,7 +82,7 @@ Implementation approach:
 Items not yet scheduled:
 
 - Confirm first GitHub CI run after the Node 24 action bump (checkout/upload-artifact/setup-python@v7) is green and still publishes `coverage-report`, `requirement-coverage`, `mutants-diff` artifacts
-- Mutation job: a test hung by a mutant turns it into TIMEOUT even when another test already failed, because nextest's fail-fast waits for running tests. Evaluate running the mutation tests with `--max-fail 1:immediate` (e.g. a nextest profile used via `additional_cargo_test_args` in `.cargo/mutants.toml`); if the failing test reliably gets a test thread before hung ones occupy all of them, the `ConnectionReceiver::recv` `exclude_re` entry could go
+- Mutation job: cargo-mutants now runs nextest with the `mutants` profile (`.config/nextest.toml`: hung tests terminated after 2 × 20 s, run stops at the first failure), so a mutant that hangs tests counts as caught. Check with `cargo mutants` whether the `ConnectionReceiver::recv` `exclude_re` entry in `.cargo/mutants.toml` (its comment still assumes nextest waits for running tests) can go
 - `build.rs` emits `rerun-if-changed=.git/HEAD`; in a git worktree `.git` is a file, the path never exists and cargo reruns the build script and recompiles `recentip` on every invocation (also makes local `cargo mutants --timeout 60` report TIMEOUT). Resolve the real HEAD path (e.g. `git rev-parse --git-path HEAD`) or drop the line
 - `subscription_endpoint_usage` is keyed by (`service_id`, `instance_id`) without major version: unsubscribing v1 unregisters a port that v2 of the same service still shares
 - `expire_client_subscriptions_to_rebooted_peer` (`src/runtime/event_loop.rs`) never removes anything: `handle_peer_reboot` calls it after `expire_services_from_rebooted_peer`, which already removed every subscription it would select (same SD-source-IP and pending-ACK predicate), so replacing its body with `()` survives the full suite (cargo-mutants). Delete it, or merge it into `expire_services_from_rebooted_peer`; if it ever removes subscriptions, it must call `prune_udp_subscription_routes` afterwards
@@ -131,7 +131,7 @@ Items not yet scheduled:
 
 | Category | Status |
 |----------|--------|
-| **Total tests** | 603 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
+| **Total tests** | 619 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
 | **Ignored (stubs)** | 9 TP tests, needs implementation |
 | **Ignored (design choice)** | 1 test (`subscribe_to_unknown_eventgroup_should_nack`) |
 | **Ignored (network)** | 1 test (`udp_events_real_network`) |
