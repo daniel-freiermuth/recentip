@@ -56,7 +56,7 @@
 //! | `sub_fixed_port_two_servers_diff_major_shares_socket` | 2 servers, same svc+instance, diff major → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_two_servers_diff_instance_shares_socket` | 2 servers, same svc, diff instance → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_one_server_diff_major_shares_socket` | 1 server, same svc+instance, diff major → both proxies request same explicit port, socket shared, both subscribes succeed |
-//! | `sub_fixed_port_drop_socket_owner_releases_port_shared_by_other_major` | 1 server, same svc+instance, v1/eg-1 binds fixed port, v2/eg-1 shares it, v1 sub dropped, v1/eg-1 re-subscribed on same port → re-binds the port and receives its events |
+//! | `sub_fixed_port_drop_socket_owner_keeps_port_shared_by_other_major` | 1 server, same svc+instance, v1/eg-1 binds fixed port, v2/eg-1 shares it, v1 sub dropped, v1/eg-1 re-subscribed on same port → shares the socket v2 keeps open and receives its events |
 //! | `sub_fixed_port_one_server_diff_instance_shares_socket` | 1 server, same svc, diff instance → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_one_server_diff_service_shares_socket` | 1 server, diff service IDs, same instance → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_same_service_two_proxies_fails` | same svc, 2 proxies both request same fixed port → second `subscribe()` fails (`AddrInUse`; socket can't be shared within same service) |
@@ -4989,18 +4989,19 @@ fn sub_fixed_port_one_server_diff_major_shares_socket() {
 }
 
 // -----------------------------------------------------------------------
-// sub_fixed_port_drop_socket_owner_releases_port_shared_by_other_major
+// sub_fixed_port_drop_socket_owner_keeps_port_shared_by_other_major
 // -----------------------------------------------------------------------
 
 /// One server offers the same service ID and instance ID at major 1 and
 /// major 2. With one fixed source port, v1/eg-1 binds a dedicated socket on it
-/// and v2/eg-1 shares that socket. The v1 subscription is dropped, which closes
-/// the socket, and v1/eg-1 is subscribed again on the same port.
+/// and v2/eg-1 shares that socket. The v1 subscription is dropped, and v1/eg-1
+/// is subscribed again on the same port.
 ///
-/// The port must not stay registered as bound just because v2 still lists it:
-/// the re-subscription has to bind a new socket and receive its events.
+/// v2 still routes on the socket, so it stays open and the port registered:
+/// the re-subscription has to share it (not fail to bind it again) and
+/// receive its events.
 #[test_log::test]
-fn sub_fixed_port_drop_socket_owner_releases_port_shared_by_other_major() {
+fn sub_fixed_port_drop_socket_owner_keeps_port_shared_by_other_major() {
     use recentip::config::TransportPreference;
 
     const SHARED_PORT: u16 = 49650;
@@ -5093,7 +5094,7 @@ fn sub_fixed_port_drop_socket_owner_releases_port_shared_by_other_major() {
             .expect("subscribe major-2 timeout")
             .expect("subscribe major-2 failed");
 
-        // Closes the dedicated socket v1 bound on SHARED_PORT.
+        // v2 still routes on the dedicated socket v1 bound on SHARED_PORT.
         drop(sub_v1);
 
         let resubscribed_v1 = tokio::time::timeout(Duration::from_secs(5), proxy_v1.subscribe(eg1))

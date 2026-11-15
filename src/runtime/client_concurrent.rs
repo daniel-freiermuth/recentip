@@ -134,7 +134,7 @@ pub async fn handle_subscribe_tcp<T: TcpStream>(
                 &events,
                 response,
                 endpoint_for_subscribe,
-                None,
+                false,
                 conn_key,
                 Some(tcp_endpoint),
                 Transport::Tcp,
