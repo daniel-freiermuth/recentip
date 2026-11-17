@@ -603,6 +603,8 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             mut message,
             target,
         } => {
+            // feat_req_someipsd_210: send entries sorted
+            message.sort_entries();
             // Session counter and Reboot flag per channel (feat_req_someipsd_41, _765)
             let session_id = state.next_sd_session_id(&mut message);
             let entry_types: Vec<String> = message
@@ -1674,6 +1676,8 @@ async fn send_stop_offers<U: UdpSocket>(
         ));
     }
 
+    // feat_req_someipsd_210: send entries sorted
+    msg.sort_entries();
     let session_id = state.next_multicast_session_id();
     let data = msg.serialize(session_id);
     let _ = sd_socket.send_to(&data, config.sd_multicast_addr()).await;
