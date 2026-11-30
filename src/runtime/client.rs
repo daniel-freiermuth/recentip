@@ -759,7 +759,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
     );
 }
 
-/// Handle `Command::Unsubscribe`
+/// Handle the unsubscribe of one eventgroup of a dropped `Subscription`
 pub fn handle_unsubscribe(
     service_id: crate::ServiceId,
     instance_id: crate::InstanceId,

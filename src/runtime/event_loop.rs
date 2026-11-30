@@ -26,7 +26,7 @@ use crate::runtime::ServiceAvailability;
 use crate::runtime::client::{handle_incoming_notification, handle_incoming_response};
 use crate::runtime::server::{handle_incoming_fire_forget, handle_incoming_request};
 use crate::runtime::{
-    Command, client,
+    Command, UnsubscribeEventgroup, client,
     client_concurrent::handle_subscribe_tcp,
     sd::{
         Action, build_find_message, build_offer_message, handle_find_request, handle_offer,
@@ -83,6 +83,7 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
     sd_unicast_socket: Option<U>,
     config: RuntimeConfig,
     mut cmd_rx: mpsc::Receiver<Command>,
+    mut unsubscribe_rx: mpsc::UnboundedReceiver<UnsubscribeEventgroup>,
     mut method_rx: mpsc::Receiver<RpcMessage>,
     rpc_tx: mpsc::Sender<RpcMessage>,
     mut tcp_rpc_rx: mpsc::Receiver<ServerTcpMessage>,
@@ -304,8 +305,16 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
                 }
             }
 
+            // Handle unsubscribes of dropped Subscriptions
+            Some(unsubscribe) = unsubscribe_rx.recv() => {
+                handle_unsubscribe_eventgroup(unsubscribe, &mut state);
+            }
+
             // Handle commands from handles
             cmd = cmd_rx.recv() => {
+                // Unsubscribes queued before this command must take effect first,
+                // e.g. a drop followed by a re-subscribe on the same fixed port.
+                drain_unsubscribes(&mut unsubscribe_rx, &mut state);
                 match cmd {
                     Some(Command::Shutdown) | None => {
                         tracing::info!("SomeIp shutting down, draining {} pending responses", pending_responses.len());
@@ -1238,6 +1247,35 @@ fn rebase_option_indices(
         .collect()
 }
 
+/// Apply the unsubscribe of one eventgroup of a dropped `Subscription`
+fn handle_unsubscribe_eventgroup(unsubscribe: UnsubscribeEventgroup, state: &mut RuntimeState) {
+    let UnsubscribeEventgroup {
+        service_id,
+        instance_id,
+        major_version,
+        eventgroup_id,
+        subscription_id,
+    } = unsubscribe;
+    client::handle_unsubscribe(
+        service_id,
+        instance_id,
+        major_version,
+        eventgroup_id,
+        subscription_id,
+        state,
+    );
+}
+
+/// Apply every queued unsubscribe of dropped `Subscription`s
+fn drain_unsubscribes(
+    unsubscribe_rx: &mut mpsc::UnboundedReceiver<UnsubscribeEventgroup>,
+    state: &mut RuntimeState,
+) {
+    while let Ok(unsubscribe) = unsubscribe_rx.try_recv() {
+        handle_unsubscribe_eventgroup(unsubscribe, state);
+    }
+}
+
 /// Handle a command from a handle
 fn handle_command(cmd: Command, state: &mut RuntimeState) -> Option<Vec<Action>> {
     let mut actions = Vec::new();
@@ -1319,23 +1357,6 @@ fn handle_command(cmd: Command, state: &mut RuntimeState) -> Option<Vec<Action>>
 
         // Subscribe is handled separately in runtime_task for async TCP connection
         Command::Subscribe { .. } => {}
-
-        Command::Unsubscribe {
-            service_id,
-            instance_id,
-            major_version,
-            eventgroup_id,
-            subscription_id,
-        } => {
-            client::handle_unsubscribe(
-                service_id,
-                instance_id,
-                major_version,
-                eventgroup_id,
-                subscription_id,
-                state,
-            );
-        }
 
         Command::RegisterEvent {
             service_id,
