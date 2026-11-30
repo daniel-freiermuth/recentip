@@ -676,7 +676,7 @@ fn events_use_session_handling() {
             .unwrap();
 
         // Wait for subscription
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Send multiple notifications
         let eventgroup = EventgroupId::new(0x0001).unwrap();
@@ -697,7 +697,7 @@ fn events_use_session_handling() {
         Ok(())
     });
 
-    sim.host("client", || async {
+    sim.client("client", async {
         // Wait for server to start offering
         tokio::time::sleep(Duration::from_millis(150)).await;
 

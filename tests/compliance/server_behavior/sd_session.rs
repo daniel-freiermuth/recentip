@@ -865,7 +865,7 @@ fn detect_peer_reboot_flag_transition_0_to_1() {
         .build();
 
     // Client (library under test) discovers services from both servers
-    sim.host("client", || async move {
+    sim.client("client", async move {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         // Monitor SD events to detect service expiration
@@ -1014,7 +1014,7 @@ fn no_false_positive_on_normal_1_to_0_transition() {
         .simulation_duration(Duration::from_secs(30))
         .build();
 
-    sim.host("client", || async move {
+    sim.client("client", async move {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         let proxy = runtime.find(TEST_SERVICE_ID);
@@ -1411,7 +1411,7 @@ fn detect_peer_reboot_session_regression() {
         .simulation_duration(Duration::from_secs(30))
         .build();
 
-    sim.host("client", || async move {
+    sim.client("client", async move {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         let proxy = runtime.find(TEST_SERVICE_ID);
@@ -1754,7 +1754,7 @@ fn detect_peer_reboot_session_regression_multi_peer() {
         .build();
 
     // Client (library under test) discovers services from both servers
-    sim.host("client", || async move {
+    sim.client("client", async move {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         let mut sd_events = runtime.monitor_sd().await.unwrap();
