@@ -114,6 +114,7 @@ Items not yet scheduled:
 - Reboot-detection tests in `tests/compliance/server_behavior/sd_session.rs` (`detect_peer_reboot_flag_transition_0_to_1`, `detect_peer_reboot_session_regression`, `detect_peer_reboot_session_regression_multi_peer`) now run but keep their expiry assertions commented out ("until feat_req_someipsd_871 is implemented"); enable them and fix whatever they expose
 - `real_network::*` compliance tests share fixed localhost ports and fail when run in parallel (12 failures with default threads, all pass with `--test-threads=1`); serialize them
 - Flaky (1 failure in 56 local stress iterations): `tcp_binding::server_detects_client_reboot_clears_subscriptions_port_reuse` — turmoil can deliver the wire client's post-reboot SD Subscribes (session 1, then 2) out of order; the server sees session 2 → 1, detects a reboot after the fresh connections exist and closes SERVICE3's new TCP connection ("SERVICE3 TCP connection closed unexpectedly!"). Fix ordering in the test (await SERVICE2's ACK before subscribing SERVICE3, or one SD message with both entries)
+- `OfferedService::drop` (`StopFind`, `src/handles/client/proxy.rs`) and `ServiceOffering::drop` (`StopOffer`, `src/handles/server/offering.rs`) still `try_send` on the bounded 64-slot command channel and only log on `Full`; on a current-thread runtime, dropping more than 64 handles at once loses the command (a lost `StopOffer` keeps the service offered). `Subscription::drop` was moved to the unbounded `unsubscribe_tx` channel for the same reason
 
 ---
 
