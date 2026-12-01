@@ -1588,4 +1588,52 @@ mod tests {
             "resume resets the drop count"
         );
     }
+
+    /// Static listeners are keyed per eventgroup and the event header carries
+    /// only the service: an event reaches listeners of its own service and
+    /// no listener of another service.
+    #[test_log::test]
+    fn static_listener_receives_only_events_of_its_service() {
+        let mut state = test_state();
+        let server: SocketAddrV4 = "127.0.0.1:30509".parse().unwrap();
+        discover_udp_service(&state, server);
+
+        let listener_key = |service_id| SubscriberKey {
+            service_id,
+            instance_id: SUB_KEY.instance_id,
+            major_version: SUB_KEY.major_version,
+            eventgroup_id: 0x0001,
+        };
+        let (own_tx, mut own_rx) = mpsc::channel(4);
+        let (other_tx, mut other_rx) = mpsc::channel(4);
+        for (service_id, events_tx) in [(SUB_KEY.service_id, own_tx), (0x5678, other_tx)] {
+            state.static_listeners.insert(
+                listener_key(service_id),
+                StaticListener {
+                    events_tx,
+                    dropped_events: DroppedEventTracker::default(),
+                },
+            );
+        }
+
+        crate::runtime::client::handle_incoming_notification(
+            &notification_header(0x8001),
+            bytes::Bytes::from_static(b"payload"),
+            server,
+            &mut state,
+            0,
+            Transport::Udp,
+        );
+
+        assert_eq!(
+            drain(&mut own_rx),
+            1,
+            "listener of the notifying service receives the event"
+        );
+        assert_eq!(
+            drain(&mut other_rx),
+            0,
+            "listener of another service receives nothing"
+        );
+    }
 }
