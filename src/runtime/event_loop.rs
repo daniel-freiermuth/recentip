@@ -36,11 +36,14 @@ use crate::runtime::{
     },
     server::{self, build_response},
     state::{
-        PendingServerResponse, PendingSubscriptionKey, RpcMessage, RpcSendMessage, RuntimeState,
-        SdChannel, ServiceKey,
+        PendingServerResponse, PendingSubscriptionKey, RpcMessage, RpcSendMessage,
+        RpcTransportSender, RuntimeState, SdChannel, ServiceKey,
     },
 };
-use crate::tcp::{ClientTcpMessage, ServerTcpMessage, TcpCleanupRequest, TcpConnectionPool};
+use crate::tcp::{
+    ClientTcpMessage, ServerTcpMessage, TcpCleanupRequest, TcpConnectionPool,
+    ensure_fits_tcp_message,
+};
 use crate::wire::{
     Header, MessageType, SD_METHOD_ID, SD_SERVICE_ID, SdEntry, SdEntryType, SdMessage,
     validate_protocol_version,
@@ -487,6 +490,22 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
 
             // Handle completed server responses
             Some((context, result)) = pending_responses.next() => {
+                // A reply too large for TCP would make the client close the
+                // connection (`next_tcp_frame`); answer E_NOT_OK instead so the
+                // call still completes.
+                let result = result.and_then(|payload| {
+                    if matches!(context.rpc_transport, RpcTransportSender::Tcp(_)) {
+                        ensure_fits_tcp_message(Header::SIZE.saturating_add(payload.len()))
+                            .inspect_err(|e| {
+                                tracing::error!(
+                                    "Replacing response to {} with E_NOT_OK: {}",
+                                    context.client_addr,
+                                    e
+                                );
+                            })?;
+                    }
+                    Ok(payload)
+                });
                 let response_data = match result {
                     Ok(payload) => build_response(
                         context.service_id,

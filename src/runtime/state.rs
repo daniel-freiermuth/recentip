@@ -308,10 +308,12 @@ impl RpcTransportSender {
                 .send(RpcSendMessage { data, to })
                 .await
                 .map_err(|_| Error::RuntimeShutdown),
-            Self::Tcp(tx) => tx
-                .send(TcpSendMessage { data, to })
-                .await
-                .map_err(|_| Error::RuntimeShutdown),
+            Self::Tcp(tx) => {
+                crate::tcp::ensure_fits_tcp_message(data.len())?;
+                tx.send(TcpSendMessage { data, to })
+                    .await
+                    .map_err(|_| Error::RuntimeShutdown)
+            }
         }
     }
 }

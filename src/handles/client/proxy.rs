@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
-use crate::config::{TransportPolicy, TransportSelection};
+use crate::config::{Transport, TransportPolicy, TransportSelection};
 use crate::error::{Error, Result};
 use crate::handles::runtime::RuntimeInner;
 use crate::runtime::Command;
+use crate::wire::Header;
 use crate::{EventgroupId, InstanceId, MethodId, OfferedEndpoints, Response, ServiceId};
 
 use super::SubscriptionBuilder;
@@ -216,12 +217,15 @@ impl OfferedService {
     ///
     /// # Errors
     ///
-    /// Returns an error if the runtime is shut down or the call fails.
+    /// Returns an error if the runtime is shut down or the call fails, and
+    /// [`Error::Io`] ([`std::io::ErrorKind::InvalidInput`]) without sending
+    /// anything if the request is too large for the TCP transport.
     pub async fn call(&self, method: MethodId, payload: impl AsRef<[u8]>) -> Result<Response> {
+        let sel = self.effective_transport()?;
+        ensure_fits_transport(&sel, payload.as_ref().len())?;
+
         let payload_bytes = bytes::Bytes::copy_from_slice(payload.as_ref());
         let (response_tx, response_rx) = oneshot::channel();
-
-        let sel = self.effective_transport()?;
 
         self.inner
             .send_command(Command::Call {
@@ -242,11 +246,14 @@ impl OfferedService {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::RuntimeShutdown`] if the runtime has been dropped.
+    /// Returns [`Error::RuntimeShutdown`] if the runtime has been dropped, and
+    /// [`Error::Io`] ([`std::io::ErrorKind::InvalidInput`]) without sending
+    /// anything if the request is too large for the TCP transport.
     pub async fn fire_and_forget(&self, method: MethodId, payload: &[u8]) -> Result<()> {
-        let payload_bytes = bytes::Bytes::copy_from_slice(payload);
-
         let sel = self.effective_transport()?;
+        ensure_fits_transport(&sel, payload.len())?;
+
+        let payload_bytes = bytes::Bytes::copy_from_slice(payload);
 
         self.inner
             .send_command(Command::FireAndForget {
@@ -365,4 +372,13 @@ impl OfferedService {
             .get(&key)
             .is_some_and(|svc| svc.is_alive())
     }
+}
+
+/// Refuse a request whose message would exceed what the selected transport
+/// lets a peer receive (TCP only; UDP segments large messages with SOME/IP-TP).
+fn ensure_fits_transport(sel: &TransportSelection, payload_len: usize) -> Result<()> {
+    if sel.transport == Transport::Tcp {
+        crate::tcp::ensure_fits_tcp_message(Header::SIZE.saturating_add(payload_len))?;
+    }
+    Ok(())
 }
