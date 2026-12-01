@@ -66,7 +66,7 @@ use super::state::{
 };
 use crate::OfferedEndpoints;
 use crate::config::{SD_TTL_INFINITE, Transport};
-use crate::wire::{L4Protocol, SdEntry, SdMessage, SdOption};
+use crate::wire::{L4Protocol, SdEntry, SdMessage, SdOption, ServiceInstanceIds};
 
 // ============================================================================
 // ACTION TYPE
@@ -313,11 +313,9 @@ pub fn handle_offer(
         );
 
         // Build SubscribeEventgroup message with all eventgroups
-        let msg = build_subscribe_message(
-            entry.service_id,
-            entry.instance_id,
-            entry.major_version,
-            sub.eventgroup_id,
+        let msg = build_subscribe_message_multi(
+            key,
+            &[sub.eventgroup_id],
             endpoint_for_subscribe,
             endpoint_for_subscribe.port(),
             sd_flags,
@@ -911,9 +909,11 @@ pub fn build_offer_message(
     let num_options = option_indices.len() as u8;
 
     msg.add_entry(SdEntry::offer_service(
-        key.service_id,
-        key.instance_id,
-        offered.major_version,
+        ServiceInstanceIds {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major_version: offered.major_version,
+        },
         offered.minor_version,
         ttl,
         first_opt_idx,
@@ -930,66 +930,33 @@ pub fn build_stop_offer_message(
 ) -> SdMessage {
     let mut msg = SdMessage::new(sd_flags);
     msg.add_entry(SdEntry::stop_offer_service(
-        key.service_id,
-        key.instance_id,
-        offered.major_version,
+        ServiceInstanceIds {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major_version: offered.major_version,
+        },
         offered.minor_version,
     ));
     msg
 }
 
 /// Build a `FindService` SD message
-pub fn build_find_message(
-    service_id: u16,
-    instance_id: u16,
-    major_version: u8,
-    sd_flags: u8,
-    ttl: u32,
-) -> SdMessage {
+pub fn build_find_message(key: ServiceKey, sd_flags: u8, ttl: u32) -> SdMessage {
     let mut msg = SdMessage::new(sd_flags);
     msg.add_entry(SdEntry::find_service(
-        service_id,
-        instance_id,
-        major_version,
+        key.into(),
         0xFFFF_FFFF, // Minor version is always ANY on wire per spec
         ttl,
     ));
     msg
 }
 
-/// Build a `SubscribeEventgroup` SD message
-pub fn build_subscribe_message(
-    service_id: u16,
-    instance_id: u16,
-    major_version: u8,
-    eventgroup_id: u16,
-    local_endpoint: SocketAddrV4,
-    client_rpc_port: u16,
-    sd_flags: u8,
-    ttl: u32,
-    transport: Transport,
-) -> SdMessage {
-    build_subscribe_message_multi(
-        service_id,
-        instance_id,
-        major_version,
-        &[eventgroup_id],
-        local_endpoint,
-        client_rpc_port,
-        sd_flags,
-        ttl,
-        transport,
-    )
-}
-
-/// Build a Subscribe SD message with multiple eventgroups
+/// Build a Subscribe SD message with one or more eventgroups
 ///
 /// Clusters multiple `SubscribeEventgroup` entries into ONE SD message
 /// to prevent duplicate session IDs and reboot detection issues.
 pub fn build_subscribe_message_multi(
-    service_id: u16,
-    instance_id: u16,
-    major_version: u8,
+    key: ServiceKey,
     eventgroup_ids: &[u16],
     local_endpoint: SocketAddrV4,
     client_rpc_port: u16,
@@ -1011,14 +978,7 @@ pub fn build_subscribe_message_multi(
 
     // Add one SubscribeEventgroup entry per eventgroup, all sharing the same endpoint option
     for &eventgroup_id in eventgroup_ids {
-        let mut entry = SdEntry::subscribe_eventgroup(
-            service_id,
-            instance_id,
-            major_version,
-            eventgroup_id,
-            ttl,
-            0,
-        );
+        let mut entry = SdEntry::subscribe_eventgroup(key.into(), eventgroup_id, ttl, 0);
         entry.index_1st_option = opt_idx;
         entry.num_options_1 = 1;
         msg.add_entry(entry);
@@ -1026,37 +986,12 @@ pub fn build_subscribe_message_multi(
     msg
 }
 
-/// Build an Unsubscribe (`StopSubscribeEventgroup`) SD message
-pub fn build_unsubscribe_message(
-    service_id: u16,
-    instance_id: u16,
-    major_version: u8,
-    eventgroup_id: u16,
-    local_endpoint: SocketAddrV4,
-    client_rpc_port: u16,
-    sd_flags: u8,
-    transport: Transport,
-) -> SdMessage {
-    build_unsubscribe_message_multi(
-        service_id,
-        instance_id,
-        major_version,
-        &[eventgroup_id],
-        local_endpoint,
-        client_rpc_port,
-        sd_flags,
-        transport,
-    )
-}
-
-/// Build an Unsubscribe SD message with multiple eventgroups
+/// Build an Unsubscribe (`StopSubscribeEventgroup`) SD message with one or more eventgroups
 ///
 /// Clusters multiple `StopSubscribeEventgroup` entries into ONE SD message
 /// to prevent duplicate session IDs and reboot detection issues.
 pub fn build_unsubscribe_message_multi(
-    service_id: u16,
-    instance_id: u16,
-    major_version: u8,
+    key: ServiceKey,
     eventgroup_ids: &[u16],
     local_endpoint: SocketAddrV4,
     client_rpc_port: u16,
@@ -1079,9 +1014,7 @@ pub fn build_unsubscribe_message_multi(
     // Add one StopSubscribeEventgroup entry per eventgroup, all sharing the same endpoint option
     for &eventgroup_id in eventgroup_ids {
         let mut entry = SdEntry::subscribe_eventgroup(
-            service_id,
-            instance_id,
-            major_version,
+            key.into(),
             eventgroup_id,
             0, // TTL=0 indicates unsubscribe
             0,

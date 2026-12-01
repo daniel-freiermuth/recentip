@@ -606,6 +606,18 @@ impl SdEntryType {
     }
 }
 
+/// The service-identifying fields of an SD entry, passed by field name so that
+/// `instance_id` cannot be transposed with an eventgroup ID or the service ID.
+///
+/// Fields hold raw wire values: SD entries may carry wildcards (instance 0xFFFF,
+/// major version 0xFF) and echo whatever a peer sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceInstanceIds {
+    pub service_id: u16,
+    pub instance_id: u16,
+    pub major_version: u8,
+}
+
 /// A parsed SD entry
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdEntry {
@@ -742,18 +754,12 @@ impl SdEntry {
     }
 
     /// Create a `FindService` entry
-    pub const fn find_service(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
-        minor_version: u32,
-        ttl: u32,
-    ) -> Self {
+    pub const fn find_service(service: ServiceInstanceIds, minor_version: u32, ttl: u32) -> Self {
         Self {
             entry_type: SdEntryType::FindService,
-            service_id,
-            instance_id,
-            major_version,
+            service_id: service.service_id,
+            instance_id: service.instance_id,
+            major_version: service.major_version,
             ttl,
             minor_version,
             eventgroup_id: 0,
@@ -767,9 +773,7 @@ impl SdEntry {
 
     /// Create an `OfferService` entry
     pub const fn offer_service(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
+        service: ServiceInstanceIds,
         minor_version: u32,
         ttl: u32,
         option_index: u8,
@@ -777,9 +781,9 @@ impl SdEntry {
     ) -> Self {
         Self {
             entry_type: SdEntryType::OfferService,
-            service_id,
-            instance_id,
-            major_version,
+            service_id: service.service_id,
+            instance_id: service.instance_id,
+            major_version: service.major_version,
             ttl,
             minor_version,
             eventgroup_id: 0,
@@ -792,37 +796,22 @@ impl SdEntry {
     }
 
     /// Create a `StopOfferService` entry (`OfferService` with TTL=0)
-    pub const fn stop_offer_service(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
-        minor_version: u32,
-    ) -> Self {
-        Self::offer_service(
-            service_id,
-            instance_id,
-            major_version,
-            minor_version,
-            0,
-            0,
-            0,
-        )
+    pub const fn stop_offer_service(service: ServiceInstanceIds, minor_version: u32) -> Self {
+        Self::offer_service(service, minor_version, 0, 0, 0)
     }
 
     /// Create a `SubscribeEventgroup` entry
     pub const fn subscribe_eventgroup(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
+        service: ServiceInstanceIds,
         eventgroup_id: u16,
         ttl: u32,
         counter: u8,
     ) -> Self {
         Self {
             entry_type: SdEntryType::SubscribeEventgroup,
-            service_id,
-            instance_id,
-            major_version,
+            service_id: service.service_id,
+            instance_id: service.instance_id,
+            major_version: service.major_version,
             ttl,
             minor_version: 0,
             eventgroup_id,
@@ -1184,6 +1173,12 @@ impl SdMessage {
 mod tests {
     use super::*;
 
+    const TEST_SERVICE: ServiceInstanceIds = ServiceInstanceIds {
+        service_id: 0x1234,
+        instance_id: 0x0001,
+        major_version: 1,
+    };
+
     #[test_log::test]
     fn test_header_roundtrip() {
         let header = Header {
@@ -1209,7 +1204,7 @@ mod tests {
 
     #[test_log::test]
     fn test_sd_entry_roundtrip() {
-        let entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
 
         let mut buf = BytesMut::new();
         entry.serialize(&mut buf);
@@ -1250,9 +1245,7 @@ mod tests {
             port: 30501,
             protocol: L4Protocol::Udp,
         });
-        msg.add_entry(SdEntry::offer_service(
-            0x1234, 0x0001, 1, 0, 3600, opt_idx, 1,
-        ));
+        msg.add_entry(SdEntry::offer_service(TEST_SERVICE, 0, 3600, opt_idx, 1));
 
         let bytes = msg.serialize(1);
 
@@ -1273,7 +1266,7 @@ mod tests {
             port: 30501,
             protocol: L4Protocol::Udp,
         });
-        let entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, opt_idx, 1);
+        let entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, opt_idx, 1);
 
         let endpoint = msg.get_udp_endpoint(&entry);
         assert_eq!(
@@ -1303,7 +1296,7 @@ mod tests {
         // Entry with two option runs:
         // - First run: option 0 (multicast)
         // - Second run: option 1 (UDP endpoint)
-        let mut entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let mut entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
         entry.index_2nd_option = 1;
         entry.num_options_2 = 1;
 
@@ -1333,7 +1326,7 @@ mod tests {
         });
 
         // First run has UDP, second run has TCP
-        let mut entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let mut entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
         entry.index_2nd_option = 1;
         entry.num_options_2 = 1;
 
@@ -1361,7 +1354,7 @@ mod tests {
             port: 30490,
         });
 
-        let entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
 
         assert!(msg.get_udp_endpoint(&entry).is_none());
         assert!(msg.get_tcp_endpoint(&entry).is_none());

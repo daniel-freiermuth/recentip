@@ -42,7 +42,7 @@ use crate::runtime::{
 use crate::tcp::{ClientTcpMessage, ServerTcpMessage, TcpCleanupRequest, TcpConnectionPool};
 use crate::wire::{
     Header, MessageType, SD_METHOD_ID, SD_SERVICE_ID, SdEntry, SdEntryType, SdMessage,
-    validate_protocol_version,
+    ServiceInstanceIds, validate_protocol_version,
 };
 use crate::{OfferedEndpoints, ReturnCode};
 
@@ -1481,13 +1481,7 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
             find_req.last_find = now;
             find_req.repetitions_left -= 1;
 
-            let msg = build_find_message(
-                key.service_id,
-                key.instance_id,
-                key.major_version,
-                sd_flags,
-                find_ttl,
-            );
+            let msg = build_find_message(*key, sd_flags, find_ttl);
 
             actions.push(Action::SendSd {
                 message: msg,
@@ -1617,9 +1611,11 @@ async fn send_stop_offers<U: UdpSocket>(
     let mut msg = SdMessage::new(state.sd_flags(false));
     for (key, offered) in &state.offered {
         msg.add_entry(SdEntry::stop_offer_service(
-            key.service_id,
-            key.instance_id,
-            offered.major_version,
+            ServiceInstanceIds {
+                service_id: key.service_id,
+                instance_id: key.instance_id,
+                major_version: offered.major_version,
+            },
             offered.minor_version,
         ));
     }
@@ -1679,7 +1675,12 @@ mod tests {
 
     /// Ack entry referencing `num_1` options at `idx_1` (run 1) and `num_2` at `idx_2` (run 2).
     fn ack_entry(eventgroup_id: u16, idx_1: u8, num_1: u8, idx_2: u8, num_2: u8) -> SdEntry {
-        let subscribe = SdEntry::subscribe_eventgroup(0x1234, 0x0001, 1, eventgroup_id, 3, 0);
+        let service = ServiceInstanceIds {
+            service_id: 0x1234,
+            instance_id: 0x0001,
+            major_version: 1,
+        };
+        let subscribe = SdEntry::subscribe_eventgroup(service, eventgroup_id, 3, 0);
         let mut entry = SdEntry::subscribe_eventgroup_ack(&subscribe, subscribe.ttl);
         entry.index_1st_option = idx_1;
         entry.num_options_1 = num_1;

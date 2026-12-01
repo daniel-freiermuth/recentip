@@ -58,7 +58,7 @@ use tokio::time::Instant;
 
 use super::command::ServiceAvailability;
 use super::sd::{
-    Action, build_find_message, build_subscribe_message_multi, build_unsubscribe_message,
+    Action, build_find_message, build_subscribe_message_multi, build_unsubscribe_message_multi,
 };
 use super::state::{
     CallKey, DedicatedSubscriptionSocket, FindRequest, PendingCall, RuntimeState, ServiceKey,
@@ -368,9 +368,7 @@ fn complete_udp_subscription(
         );
 
         let msg = build_subscribe_message_multi(
-            key.service_id,
-            key.instance_id,
-            key.major_version,
+            key,
             &eventgroups_to_subscribe,
             endpoint,
             endpoint.port(),
@@ -430,9 +428,7 @@ pub fn handle_find(
         );
 
         let msg = build_find_message(
-            service_id.value(),
-            instance_id.value(),
-            major_version.value(),
+            search_key,
             state.sd_flags(false), // Multicast FindService, so FLAG_UNICAST=0
             state.config.find_ttl,
         );
@@ -927,11 +923,9 @@ pub fn handle_unsubscribe(
         return;
     };
 
-    let msg = build_unsubscribe_message(
-        service_id.value(),
-        instance_id.value(),
-        major_version,
-        eventgroup_id,
+    let msg = build_unsubscribe_message_multi(
+        key,
+        &[eventgroup_id],
         endpoint_for_unsubscribe,
         subscription_endpoint.port(),
         state.sd_flags(true),
