@@ -102,6 +102,16 @@ impl ServiceKey {
     }
 }
 
+impl From<ServiceKey> for crate::wire::ServiceInstanceIds {
+    fn from(key: ServiceKey) -> Self {
+        Self {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major_version: key.major_version,
+        }
+    }
+}
+
 /// Key for tracking server-side subscribers
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriberKey {
@@ -1083,7 +1093,16 @@ mod tests {
 
         for target in [client_a, client_b] {
             let mut ack = SdMessage::new(state.sd_flags(true));
-            let subscribe = SdEntry::subscribe_eventgroup(0x1234, 1, 1, 1, 3, 0);
+            let subscribe = SdEntry::subscribe_eventgroup(
+                crate::wire::ServiceInstanceIds {
+                    service_id: 0x1234,
+                    instance_id: 1,
+                    major_version: 1,
+                },
+                1,
+                3,
+                0,
+            );
             ack.add_entry(SdEntry::subscribe_eventgroup_ack(&subscribe, subscribe.ttl));
             state.queue_unicast_sd(ack, target);
         }
@@ -1834,14 +1853,7 @@ mod tests {
     // ------------------------------------------------------------------------
 
     fn subscribe(eventgroup_id: u16) -> crate::wire::SdEntry {
-        crate::wire::SdEntry::subscribe_eventgroup(
-            SUB_KEY.service_id,
-            SUB_KEY.instance_id,
-            SUB_KEY.major_version,
-            eventgroup_id,
-            3,
-            0,
-        )
+        crate::wire::SdEntry::subscribe_eventgroup(SUB_KEY.into(), eventgroup_id, 3, 0)
     }
 
     fn ack(eventgroup_id: u16) -> crate::wire::SdEntry {
