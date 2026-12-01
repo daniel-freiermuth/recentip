@@ -1002,6 +1002,124 @@ fn detect_peer_reboot_flag_transition_0_to_1() {
     sim.run().unwrap();
 }
 
+/// feat_req_someipsd_871: Services expired because their peer rebooted are
+/// reported to `monitor_sd()` consumers.
+///
+/// A peer offers two services, reboots and re-offers only one of them. Both
+/// are dropped from the client's discovered set on reboot detection, so the
+/// monitor must see a removal event for each: otherwise the service that is not
+/// re-offered disappears silently, and the TTL-expiry path can no longer
+/// report it because its discovered entry is already gone.
+#[test_log::test]
+fn peer_reboot_expired_services_are_reported_to_sd_monitor() {
+    covers!(feat_req_someipsd_764, feat_req_someipsd_871);
+
+    const REOFFERED_SERVICE_ID: u16 = 0x1234;
+    const DROPPED_SERVICE_ID: u16 = 0x2345;
+    // Long TTL so the periodic TTL-expiry path cannot fire within the test window
+    const OFFER_TTL: u32 = 60;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.client("client", async move {
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+        let mut sd_events = runtime.monitor_sd().await.unwrap();
+
+        // (service_id, is_removal) in arrival order
+        let mut seen: Vec<(u16, bool)> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, sd_events.recv()).await {
+            match event {
+                recentip::SdEvent::ServiceAvailable { service_id, .. } => {
+                    seen.push((service_id, false));
+                }
+                recentip::SdEvent::ServiceUnavailable { service_id, .. }
+                | recentip::SdEvent::ServiceExpired { service_id, .. } => {
+                    seen.push((service_id, true));
+                }
+            }
+        }
+
+        assert!(
+            seen.contains(&(DROPPED_SERVICE_ID, false)),
+            "Service not re-offered after reboot must have been discovered first: {seen:?}"
+        );
+        assert!(
+            seen.contains(&(DROPPED_SERVICE_ID, true)),
+            "Service dropped on peer reboot must be reported to the SD monitor: {seen:?}"
+        );
+
+        let reoffered: Vec<bool> = seen
+            .iter()
+            .filter(|(id, _)| *id == REOFFERED_SERVICE_ID)
+            .map(|(_, removed)| *removed)
+            .collect();
+        let first_removal = reoffered.iter().position(|removed| *removed);
+        assert!(
+            first_removal.is_some_and(|idx| reoffered[idx + 1..].contains(&false)),
+            "Re-offered service must be reported as removed on reboot, then available again: {seen:?}"
+        );
+
+        Ok(())
+    });
+
+    sim.host("server", || async move {
+        let socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        let my_ip: std::net::Ipv4Addr = turmoil::lookup("server").to_string().parse().unwrap();
+        let client_ip: std::net::IpAddr = turmoil::lookup("client").into();
+        let client_sd_addr = std::net::SocketAddr::new(client_ip, 30490);
+
+        // Let the client register its SD monitor before anything is offered
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // Phase 1: running peer (reboot=0) offers both services
+        let mut session = 100;
+        for _ in 0..3 {
+            for (service_id, port) in [(REOFFERED_SERVICE_ID, 30509), (DROPPED_SERVICE_ID, 30510)] {
+                let offer = build_sd_offer_with_session(
+                    service_id,
+                    0x0001,
+                    TEST_SERVICE_VERSION.0,
+                    TEST_SERVICE_VERSION.1,
+                    my_ip,
+                    port,
+                    OFFER_TTL,
+                    session,
+                    false,
+                    false,
+                );
+                socket.send_to(&offer, client_sd_addr).await?;
+                session += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // Phase 2: peer rebooted (reboot=1, session restarts) and re-offers only one service
+        let offer = build_sd_offer_with_session(
+            REOFFERED_SERVICE_ID,
+            0x0001,
+            TEST_SERVICE_VERSION.0,
+            TEST_SERVICE_VERSION.1,
+            my_ip,
+            30509,
+            OFFER_TTL,
+            1,
+            true,
+            false,
+        );
+        socket.send_to(&offer, client_sd_addr).await?;
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 /// feat_req_someipsd_764: NO false positive on normal flag transition 1 → 0
 ///
 /// When reboot flag transitions from 1 to 0, this is NORMAL operation
