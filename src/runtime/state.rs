@@ -54,7 +54,7 @@ use super::sd::Action;
 use crate::config::{MethodConfig, RuntimeConfig, Transport};
 use crate::error::Result;
 use crate::runtime::event_loop::cluster_sd_actions;
-use crate::tcp::TcpSendMessage;
+use crate::tcp::{FIRST_SUBSCRIPTION_CONN_KEY, TcpSendMessage};
 use crate::wire::SdMessage;
 use crate::{InstanceId, OfferedEndpoints, PortSpec, ServiceId};
 
@@ -677,7 +677,7 @@ impl RuntimeState {
         // (server-path messages pass subscription_id = 0). Starting from 1 ensures
         // no subscription ever gets conn_key == 0, preventing accidental delivery of
         // server-path notifications to the first TCP subscription.
-        let mut slot = 1u64;
+        let mut slot = FIRST_SUBSCRIPTION_CONN_KEY;
         while committed.contains(&slot) || pending.contains(&slot) {
             slot += 1;
         }
@@ -1430,8 +1430,8 @@ mod tests {
         assert_eq!(drain(&mut rx_b), 1, "subscription B receives exactly once");
     }
 
-    /// TCP and UDP subscriptions of the same service may both carry connection
-    /// key 0 (UDP: shared client endpoint; TCP: reused RPC connection). A
+    /// UDP subscriptions on the shared client endpoint carry connection key 0.
+    /// Connection keys are only meaningful within one transport, so a
     /// notification must only reach subscriptions of the transport it arrived on.
     #[test_log::test]
     fn notification_routing_with_shared_conn_key_respects_transport() {

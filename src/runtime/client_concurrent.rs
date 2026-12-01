@@ -55,21 +55,21 @@ pub async fn handle_subscribe_tcp<T: TcpStream>(
 
     // Establish TCP connection. On port conflict, propagate the error back to
     // SubscriptionBuilder which retries with the next policy entry.
-    let (endpoint_for_subscribe, routing_conn_key) = match tcp_pool
+    let endpoint_for_subscribe = match tcp_pool
         .ensure_connected(tcp_endpoint, conn_key, local_ip, local_port)
         .await
     {
-        Ok((local_addr, routing_conn_key)) => {
+        Ok(local_addr) => {
             tracing::debug!(
                 "TCP connection established to {} (local addr: {}, conn_key: {}) for subscription to {:04x}:{:04x} eventgroups {:?}",
                 tcp_endpoint,
                 local_addr,
-                routing_conn_key,
+                conn_key,
                 service_id.value(),
                 instance_id.value(),
                 eventgroup_ids
             );
-            (local_addr, routing_conn_key)
+            local_addr
         }
         Err(e)
             if matches!(
@@ -129,9 +129,7 @@ pub async fn handle_subscribe_tcp<T: TcpStream>(
             state.release_pending_tcp_conn_key(key, conn_key);
 
             // Record subscription state (subscriptions + pending tracking).
-            // Route by the key of the connection actually used: a reused RPC
-            // connection tags its events with 0, not with the allocated conn_key.
-            let eventgroups_to_subscribe = state.record_subscription_state(
+            state.record_subscription_state(
                 key,
                 subscription_id,
                 &eventgroup_ids,
@@ -139,33 +137,29 @@ pub async fn handle_subscribe_tcp<T: TcpStream>(
                 response,
                 endpoint_for_subscribe,
                 false,
-                routing_conn_key,
+                conn_key,
                 Transport::Tcp,
             );
 
             // Queue the Subscribe SD message.
             //
-            // The first-waiter result only de-duplicates Subscribes that would
-            // advertise an endpoint already being subscribed. A dedicated
-            // connection (`routing_conn_key == conn_key`) has its own local
-            // endpoint and notifications are routed by `conn_key`, so the
-            // server must learn it even while another subscription to the same
-            // eventgroup awaits its ACK; otherwise this subscription never
-            // receives events. A reused RPC connection shares its endpoint, so
-            // the de-duplication still applies there.
-            let dedicated_connection = routing_conn_key == conn_key;
-            if dedicated_connection || !eventgroups_to_subscribe.is_empty() {
-                tracing::debug!(
-                    "Subscribing to {:04x}:{:04x} v{} eventgroups {:?} via TCP (endpoint: {}, subscription_id: {})",
-                    service_id.value(),
-                    instance_id.value(),
-                    major_version,
-                    eventgroup_ids,
-                    endpoint_for_subscribe,
-                    subscription_id
-                );
-                state.queue_unicast_sd(msg, sd_endpoint);
-            }
+            // The first-waiter result of `record_subscription_state` only
+            // de-duplicates Subscribes that would advertise an endpoint already
+            // being subscribed. Every TCP subscription of a service has its own
+            // connection slot, hence its own local endpoint, and notifications
+            // are routed by `conn_key`, so the server must learn this endpoint
+            // even while another subscription to the same eventgroup awaits its
+            // ACK; otherwise this subscription never receives events.
+            tracing::debug!(
+                "Subscribing to {:04x}:{:04x} v{} eventgroups {:?} via TCP (endpoint: {}, subscription_id: {})",
+                service_id.value(),
+                instance_id.value(),
+                major_version,
+                eventgroup_ids,
+                endpoint_for_subscribe,
+                subscription_id
+            );
+            state.queue_unicast_sd(msg, sd_endpoint);
         }),
     };
 

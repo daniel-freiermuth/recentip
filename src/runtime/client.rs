@@ -1015,7 +1015,7 @@ pub fn handle_incoming_notification(
             }
 
             // Connection keys are only meaningful within one transport: UDP subscriptions
-            // on the shared endpoint and TCP subscriptions on the RPC connection both use 0.
+            // on the shared endpoint use 0.
             if sub.transport != transport {
                 continue;
             }
