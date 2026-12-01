@@ -481,7 +481,7 @@ pub fn handle_find(
 pub fn handle_call(
     service_id: crate::ServiceId,
     interface_version: u8,
-    method_id: u16,
+    method_id: crate::MethodId,
     payload: &Bytes,
     response: tokio::sync::oneshot::Sender<crate::error::Result<Response>>,
     target_endpoint: SocketAddrV4,
@@ -494,10 +494,10 @@ pub fn handle_call(
 
     // Build request message
     let request_data = build_request(
-        service_id.value(),
+        service_id,
         method_id,
-        client_id,
-        session_id,
+        ClientId(client_id),
+        SessionId(session_id),
         interface_version,
         payload,
     );
@@ -522,7 +522,7 @@ pub fn handle_call(
 pub fn handle_fire_and_forget(
     service_id: crate::ServiceId,
     interface_version: u8,
-    method_id: u16,
+    method_id: crate::MethodId,
     payload: &Bytes,
     target_endpoint: SocketAddrV4,
     target_transport: Transport,
@@ -534,10 +534,10 @@ pub fn handle_fire_and_forget(
 
     // Build fire-and-forget message (no response tracking needed)
     let request_data = build_fire_and_forget(
-        service_id.value(),
+        service_id,
         method_id,
-        client_id,
-        session_id,
+        ClientId(client_id),
+        SessionId(session_id),
         interface_version,
         payload,
     );
@@ -1141,22 +1141,34 @@ fn forward_event(
 // MESSAGE BUILDING (CLIENT-SIDE)
 // ============================================================================
 
-use crate::wire::build_someip_message;
+use crate::wire::{ClientId, MessageIds, SessionId, build_someip_message};
+
+/// Header identifiers of an outgoing method call.
+const fn method_call_ids(
+    service_id: crate::ServiceId,
+    method_id: crate::MethodId,
+    client_id: ClientId,
+    session_id: SessionId,
+) -> MessageIds {
+    MessageIds {
+        service_id: service_id.value(),
+        method_id: method_id.value(),
+        client_id: client_id.0,
+        session_id: session_id.0,
+    }
+}
 
 /// Build a SOME/IP request message
 pub fn build_request(
-    service_id: u16,
-    method_id: u16,
-    client_id: u16,
-    session_id: u16,
+    service_id: crate::ServiceId,
+    method_id: crate::MethodId,
+    client_id: ClientId,
+    session_id: SessionId,
     interface_version: u8,
     payload: &[u8],
 ) -> Bytes {
     build_someip_message(
-        service_id,
-        method_id,
-        client_id,
-        session_id,
+        method_call_ids(service_id, method_id, client_id, session_id),
         interface_version,
         MessageType::Request,
         ReturnCode::Ok,
@@ -1166,18 +1178,15 @@ pub fn build_request(
 
 /// Build a SOME/IP fire-and-forget (`REQUEST_NO_RETURN`) message
 pub fn build_fire_and_forget(
-    service_id: u16,
-    method_id: u16,
-    client_id: u16,
-    session_id: u16,
+    service_id: crate::ServiceId,
+    method_id: crate::MethodId,
+    client_id: ClientId,
+    session_id: SessionId,
     interface_version: u8,
     payload: &[u8],
 ) -> Bytes {
     build_someip_message(
-        service_id,
-        method_id,
-        client_id,
-        session_id,
+        method_call_ids(service_id, method_id, client_id, session_id),
         interface_version,
         MessageType::RequestNoReturn,
         ReturnCode::Ok,
@@ -1188,7 +1197,7 @@ pub fn build_fire_and_forget(
 #[cfg(test)]
 mod tests {
     use super::DroppedEventTracker;
-    use super::{CallKey, PendingCall, build_request, fail_unsent_call};
+    use super::{CallKey, ClientId, PendingCall, SessionId, build_request, fail_unsent_call};
     use std::collections::HashMap;
 
     /// A request that could not be sent fails its call instead of leaving the
@@ -1214,7 +1223,14 @@ mod tests {
         );
         pending_calls.insert(other, PendingCall { response: other_tx });
 
-        let request = build_request(0x1234, 0x0001, 0x0001, 0x0007, 1, b"payload");
+        let request = build_request(
+            crate::ServiceId::new(0x1234).unwrap(),
+            crate::MethodId::new(0x0001).unwrap(),
+            ClientId(0x0001),
+            SessionId(0x0007),
+            1,
+            b"payload",
+        );
         let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
         fail_unsent_call(&request, error.into(), &mut pending_calls);
 

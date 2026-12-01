@@ -462,15 +462,45 @@ impl Header {
     }
 }
 
+/// Client ID header field. Any `u16` is a valid wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientId(pub u16);
+
+/// Session ID header field. `0x0000` means session handling is disabled (`feat_req_someip_700`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionId(pub u16);
+
+/// The four 16-bit identifiers of a SOME/IP header, passed by field name so that
+/// identifiers of the same width cannot be transposed positionally.
+///
+/// Fields hold raw wire values: responses echo whatever the request carried,
+/// including reserved IDs (`feat_req_someip_655`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageIds {
+    pub service_id: u16,
+    /// Method ID or Event ID
+    pub method_id: u16,
+    pub client_id: u16,
+    pub session_id: u16,
+}
+
+impl From<&Header> for MessageIds {
+    fn from(header: &Header) -> Self {
+        Self {
+            service_id: header.service_id,
+            method_id: header.method_id,
+            client_id: header.client_id,
+            session_id: header.session_id,
+        }
+    }
+}
+
 /// Build a complete SOME/IP message (header + payload) in one allocation.
 ///
 /// This is the shared core for all message-building helpers (`build_request`,
 /// `build_fire_and_forget`, `build_response`, `build_notification`).
 pub fn build_someip_message(
-    service_id: u16,
-    method_id: u16,
-    client_id: u16,
-    session_id: u16,
+    ids: MessageIds,
     interface_version: u8,
     message_type: MessageType,
     return_code: ReturnCode,
@@ -480,11 +510,11 @@ pub fn build_someip_message(
     let mut buf = BytesMut::with_capacity(Header::SIZE + payload.len());
 
     let header = Header {
-        service_id,
-        method_id,
+        service_id: ids.service_id,
+        method_id: ids.method_id,
         length,
-        client_id,
-        session_id,
+        client_id: ids.client_id,
+        session_id: ids.session_id,
         protocol_version: PROTOCOL_VERSION,
         interface_version,
         message_type,
