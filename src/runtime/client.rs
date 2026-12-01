@@ -758,7 +758,7 @@ pub fn handle_unsubscribe(
     let key = ServiceKey::new(service_id, instance_id, major_version);
 
     // First, gather info we need while holding an immutable borrow, then modify
-    let (removed_endpoint, remaining_for_eventgroup, transport, owned_dedicated_socket) = {
+    let (removed_endpoint, remaining_on_endpoint, transport, owned_dedicated_socket) = {
         let Some(subs) = state.subscriptions.get_mut(&key) else {
             tracing::warn!(
                 "Unsubscribe for unknown service sub_id {} on {:04x}:{:04x} v{} eventgroup {:04x}",
@@ -789,15 +789,21 @@ pub fn handle_unsubscribe(
             !(s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id)
         });
 
-        // Count remaining subscriptions for this eventgroup
-        let remaining_for_eventgroup = subs
+        // Count remaining subscriptions for this eventgroup on the removed subscription's
+        // endpoint. The server tracks one subscription per endpoint, so only these keep
+        // that endpoint subscribed.
+        let remaining_on_endpoint = subs
             .iter()
-            .filter(|s| s.eventgroup_id == eventgroup_id)
+            .filter(|s| {
+                s.eventgroup_id == eventgroup_id
+                    && Some(s.local_endpoint) == removed_endpoint
+                    && Some(s.transport) == transport
+            })
             .count();
 
         (
             removed_endpoint,
-            remaining_for_eventgroup,
+            remaining_on_endpoint,
             transport,
             owned_dedicated_socket,
         )
@@ -845,17 +851,17 @@ pub fn handle_unsubscribe(
         );
     }
 
-    // TODO looks fishy: We should unsub for every port
-    // Only send SD StopSubscribe if this was the last subscription for this eventgroup
-    if remaining_for_eventgroup > 0 {
+    // Only send SD StopSubscribe if no remaining subscription for this eventgroup
+    // uses the same endpoint
+    if remaining_on_endpoint > 0 {
         tracing::debug!(
-            "Subscription {} dropped for {:04x}:{:04x} v{} eventgroup {:04x}, but {} other(s) remain",
+            "Subscription {} dropped for {:04x}:{:04x} v{} eventgroup {:04x}, but {} other(s) remain on its endpoint",
             subscription_id,
             service_id.value(),
             instance_id.value(),
             major_version,
             eventgroup_id,
-            remaining_for_eventgroup
+            remaining_on_endpoint
         );
         return;
     }

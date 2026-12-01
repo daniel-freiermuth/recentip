@@ -25,8 +25,10 @@
 use recentip::prelude::*;
 
 use recentip::Transport;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::helpers::configure_tracing;
@@ -1491,5 +1493,265 @@ fn tcp_concurrent_subscriptions_same_eventgroup_both_receive_events() {
     assert!(
         sub2_count >= 3,
         "Second subscriber to the same eventgroup should receive events, got {sub2_count}"
+    );
+}
+
+/// Dropping one of two TCP subscriptions to the same eventgroup must send a
+/// StopSubscribeEventgroup for that subscription's own connection endpoint.
+///
+/// # Bug
+///
+/// Each TCP subscription on a dedicated connection subscribes its own local
+/// endpoint (see `tcp_concurrent_subscriptions_same_eventgroup_both_receive_events`).
+/// `handle_unsubscribe` only sent a StopSubscribeEventgroup once no other
+/// subscription to the eventgroup remained, regardless of endpoint. Dropping
+/// one of them left its endpoint subscribed on the server (forever with an
+/// infinite subscribe TTL), and dropping both only unsubscribed the endpoint
+/// that was dropped last.
+///
+/// [feat_req_someipsd_1177] StopSubscribeEventgroup references the same options
+/// as the SubscribeEventgroup it stops.
+#[test_log::test]
+fn tcp_dropping_one_of_two_same_eventgroup_subscriptions_unsubscribes_its_endpoint() {
+    covers!(feat_req_someipsd_1177);
+
+    let subscribed: Arc<Mutex<Vec<SocketAddrV4>>> = Arc::default();
+    let unsubscribed: Arc<Mutex<Vec<SocketAddrV4>>> = Arc::default();
+    let unsubscribed_while_one_remains = Arc::new(AtomicUsize::new(0));
+    let remaining_received = Arc::new(AtomicUsize::new(0));
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    let server_subscribed = Arc::clone(&subscribed);
+    let server_unsubscribed = Arc::clone(&unsubscribed);
+    sim.host("server", move || {
+        let subscribed = Arc::clone(&server_subscribed);
+        let unsubscribed = Arc::clone(&server_unsubscribed);
+        async move {
+            let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+            let mut offering = runtime
+                .offer(TCP_PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TCP_PUB_SUB_SERVICE_VERSION.0, TCP_PUB_SUB_SERVICE_VERSION.1)
+                .tcp()
+                .start()
+                .await
+                .unwrap();
+
+            let eg1 = EventgroupId::new(0x0001).unwrap();
+            let event_handle = offering
+                .event(EventId::new(0x8001).unwrap())
+                .eventgroup(eg1)
+                .create()
+                .await
+                .unwrap();
+
+            let mut ticker = tokio::time::interval(Duration::from_millis(100));
+            let mut counter = 0u8;
+            loop {
+                tokio::select! {
+                    event = offering.next() => match event {
+                        Some(recentip::ServiceEvent::Subscribe { eventgroup, client })
+                            if eventgroup == eg1 =>
+                        {
+                            subscribed.lock().unwrap().push(client.address);
+                        }
+                        Some(recentip::ServiceEvent::Unsubscribe { eventgroup, client })
+                            if eventgroup == eg1 =>
+                        {
+                            unsubscribed.lock().unwrap().push(client.address);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    _ = ticker.tick() => {
+                        event_handle.notify(&[counter]).await.unwrap();
+                        counter = counter.wrapping_add(1);
+                    }
+                }
+            }
+            Ok(())
+        }
+    });
+
+    let client_unsubscribed = Arc::clone(&unsubscribed);
+    let client_unsubscribed_while_one_remains = Arc::clone(&unsubscribed_while_one_remains);
+    let client_remaining_received = Arc::clone(&remaining_received);
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Infinite subscribe TTL disables offer-triggered renewal: the server
+        // only learns about a subscription ending through StopSubscribe.
+        let runtime = crate::helpers::turmoil_builder("client")
+            .preferred_transport(Transport::Tcp)
+            .subscribe_ttl(0xFF_FFFF)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+        let (dropped, remaining) = tokio::join!(proxy.subscribe(eg1), proxy.subscribe(eg1));
+        let dropped = dropped.expect("First subscribe should succeed");
+        let mut remaining = remaining.expect("Second subscribe should succeed");
+
+        drop(dropped);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client_unsubscribed_while_one_remains.store(
+            client_unsubscribed.lock().unwrap().len(),
+            Ordering::SeqCst,
+        );
+
+        // The remaining subscription's endpoint must stay subscribed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Ok(Some(_)) = tokio::time::timeout_at(deadline, remaining.next()).await {
+            client_remaining_received.fetch_add(1, Ordering::SeqCst);
+        }
+
+        drop(remaining);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let subscribed = subscribed.lock().unwrap().clone();
+    let unsubscribed = unsubscribed.lock().unwrap().clone();
+    let subscribed_set: HashSet<_> = subscribed.iter().copied().collect();
+    let unsubscribed_set: HashSet<_> = unsubscribed.iter().copied().collect();
+
+    assert_eq!(
+        subscribed_set.len(),
+        2,
+        "both subscriptions must subscribe their own connection endpoint, got {subscribed:?}"
+    );
+    assert_eq!(
+        unsubscribed_while_one_remains.load(Ordering::SeqCst),
+        1,
+        "dropping one subscription must stop its endpoint while the other remains \
+         (subscribed {subscribed:?}, unsubscribed {unsubscribed:?})"
+    );
+    let remaining_count = remaining_received.load(Ordering::SeqCst);
+    assert!(
+        remaining_count >= 3,
+        "the remaining subscription must keep receiving events, got {remaining_count}"
+    );
+    assert_eq!(
+        unsubscribed_set, subscribed_set,
+        "every subscribed endpoint must be stopped once both subscriptions are dropped \
+         (unsubscribed {unsubscribed:?})"
+    );
+}
+
+/// A TCP subscription that takes over the connection slot of a dropped
+/// subscription must not receive the dropped subscription's eventgroup.
+///
+/// # Bug
+///
+/// Dropping one of two subscriptions to eventgroup 1 sent no StopSubscribe for
+/// its connection endpoint, and the connection stays open. The next TCP
+/// subscription of the service (to eventgroup 2) gets the freed `conn_key`,
+/// reuses that connection, and, since TCP notifications are routed by
+/// `conn_key` only, also received eventgroup 1's events.
+///
+/// [feat_req_someipsd_1177] StopSubscribeEventgroup references the same options
+/// as the SubscribeEventgroup it stops.
+#[test_log::test]
+fn tcp_subscription_reusing_dropped_connection_slot_gets_no_stale_eventgroup_events() {
+    covers!(feat_req_someipsd_1177);
+
+    let eg2_received = Arc::new(AtomicUsize::new(0));
+    let eg1_leaked = Arc::new(AtomicUsize::new(0));
+    let eg2_clone = Arc::clone(&eg2_received);
+    let eg1_clone = Arc::clone(&eg1_leaked);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering = runtime
+            .offer(TCP_PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TCP_PUB_SUB_SERVICE_VERSION.0, TCP_PUB_SUB_SERVICE_VERSION.1)
+            .tcp()
+            .start()
+            .await
+            .unwrap();
+
+        let eg1_event = offering
+            .event(EventId::new(0x8001).unwrap())
+            .eventgroup(EventgroupId::new(0x0001).unwrap())
+            .create()
+            .await
+            .unwrap();
+        let eg2_event = offering
+            .event(EventId::new(0x8002).unwrap())
+            .eventgroup(EventgroupId::new(0x0002).unwrap())
+            .create()
+            .await
+            .unwrap();
+
+        loop {
+            eg1_event.notify(b"eg1").await.unwrap();
+            eg2_event.notify(b"eg2").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let runtime = crate::helpers::turmoil_builder("client")
+            .preferred_transport(Transport::Tcp)
+            .subscribe_ttl(0xFF_FFFF)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+        let (dropped, kept) = tokio::join!(proxy.subscribe(eg1), proxy.subscribe(eg1));
+        let dropped = dropped.expect("First eventgroup 1 subscribe should succeed");
+        let _kept = kept.expect("Second eventgroup 1 subscribe should succeed");
+
+        drop(dropped);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut eg2_sub = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.subscribe(EventgroupId::new(0x0002).unwrap()),
+        )
+        .await
+        .expect("Subscribe timeout")
+        .expect("Eventgroup 2 subscribe should succeed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, eg2_sub.next()).await {
+            if event.event_id.value() == 0x8002 {
+                eg2_clone.fetch_add(1, Ordering::SeqCst);
+            } else {
+                eg1_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let eg2_count = eg2_received.load(Ordering::SeqCst);
+    let eg1_count = eg1_leaked.load(Ordering::SeqCst);
+    assert!(
+        eg2_count >= 3,
+        "eventgroup 2 subscription must receive its events, got {eg2_count}"
+    );
+    assert_eq!(
+        eg1_count, 0,
+        "eventgroup 2 subscription must not receive eventgroup 1 events of the dropped subscription"
     );
 }
