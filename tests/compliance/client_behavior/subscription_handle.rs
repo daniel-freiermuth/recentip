@@ -4,7 +4,8 @@ use std::{
     time::Duration,
 };
 
-use recentip::{EventId, EventgroupId, InstanceId, OfferedService};
+use recentip::config::{TransportPolicy, TransportPreference};
+use recentip::{EventId, EventgroupId, InstanceId, OfferedService, Subscription};
 use tracing::Instrument;
 
 use super::helpers::{
@@ -125,6 +126,122 @@ struct WireSubscribeLog {
     renewed_after_stop: BTreeMap<u16, usize>,
 }
 
+/// Simulation for [`serve_offers_and_ack_subscribes`] with many eventgroups.
+///
+/// The wire server ACKs each eventgroup in its own datagram. Zero latency keeps them in
+/// order (reordered unicast sessions with the reboot flag set look like a server reboot),
+/// and the client socket must buffer more than turmoil's default 64 datagrams.
+fn many_eventgroups_sim() -> turmoil::Sim<'static> {
+    turmoil::Builder::new()
+        .max_message_latency(Duration::from_millis(0))
+        .udp_capacity(256)
+        .simulation_duration(Duration::from_secs(30))
+        .build()
+}
+
+/// Wire-level server: offers [`TEST_SERVICE_ID`] cyclically (1 s, TTL 3), ACKs every
+/// SubscribeEventgroup in its own datagram and records the entries in `log`.
+async fn serve_offers_and_ack_subscribes(log: Arc<Mutex<WireSubscribeLog>>) -> turmoil::Result {
+    let my_ip: std::net::Ipv4Addr = turmoil::lookup("wire_server").to_string().parse().unwrap();
+    let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+    sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+    let sd_multicast: std::net::SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+    let mut buf = [0u8; 65535];
+    let mut last_offer = tokio::time::Instant::now() - Duration::from_secs(10);
+    let mut next_multicast_session_id: u16 = 1;
+    let mut next_unicast_session_id: u16 = 1;
+
+    loop {
+        if last_offer.elapsed() >= Duration::from_secs(1) {
+            let offer = build_sd_offer_with_session(
+                TEST_SERVICE_ID,
+                0x0001,
+                1,
+                0,
+                my_ip,
+                30509,
+                3,
+                next_multicast_session_id,
+                next_multicast_session_id == 1,
+                false,
+            );
+            next_multicast_session_id += 1;
+            sd_socket.send_to(&offer, sd_multicast).await?;
+            last_offer = tokio::time::Instant::now();
+        }
+
+        let Ok(Ok((len, from))) =
+            tokio::time::timeout(Duration::from_millis(100), sd_socket.recv_from(&mut buf)).await
+        else {
+            continue;
+        };
+        let Some((_header, sd_msg)) = parse_sd_message(&buf[..len]) else {
+            continue;
+        };
+        for entry in &sd_msg.entries {
+            if entry.entry_type != recentip::wire::SdEntryType::SubscribeEventgroup
+                || entry.service_id != TEST_SERVICE_ID
+            {
+                continue;
+            }
+            if entry.ttl == 0 {
+                log.lock().unwrap().stopped.insert(entry.eventgroup_id);
+                continue;
+            }
+            {
+                let mut log = log.lock().unwrap();
+                if !log.stopped.is_empty() {
+                    *log.renewed_after_stop
+                        .entry(entry.eventgroup_id)
+                        .or_default() += 1;
+                }
+            }
+            let ack = build_sd_subscribe_ack_with_session(
+                entry.service_id,
+                entry.instance_id,
+                entry.major_version,
+                entry.eventgroup_id,
+                entry.ttl,
+                next_unicast_session_id,
+            );
+            next_unicast_session_id += 1;
+            sd_socket.send_to(&ack, from).await?;
+        }
+    }
+}
+
+/// Find the service offered by [`serve_offers_and_ack_subscribes`].
+async fn find_wire_service(
+    runtime: &recentip::SomeIp<
+        turmoil::net::UdpSocket,
+        turmoil::net::TcpStream,
+        turmoil::net::TcpListener,
+    >,
+) -> OfferedService {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime
+            .find(TEST_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await
+    .expect("Discovery timeout")
+    .expect("Service available")
+}
+
+/// Subscribe to eventgroups `1..=count` of `proxy` in one `Subscription`.
+async fn subscribe_eventgroups(proxy: &OfferedService, count: u16) -> Subscription {
+    let mut builder = proxy.subscribe(EventgroupId::new(1).unwrap());
+    for eventgroup in 2..=count {
+        builder = builder.and(EventgroupId::new(eventgroup).unwrap());
+    }
+    tokio::time::timeout(Duration::from_secs(5), builder)
+        .await
+        .expect("Subscribe timeout")
+        .expect("Subscribe should succeed")
+}
+
 /// Dropping a `Subscription` sends StopSubscribeEventgroup for every one of its
 /// eventgroups, even when it holds more eventgroups than the runtime's command
 /// channel (64 slots) can queue. `Drop` runs synchronously, so on a current-thread
@@ -138,92 +255,12 @@ struct WireSubscribeLog {
 fn test_drop_unsubscribes_all_eventgroups_beyond_command_channel_capacity() {
     const EVENTGROUP_COUNT: u16 = 65;
 
-    // The wire server ACKs each of the 65 eventgroups in its own datagram. Zero latency
-    // keeps them in order (reordered unicast sessions with the reboot flag set look like
-    // a server reboot), and the client socket must buffer more than turmoil's default 64.
-    let mut sim = turmoil::Builder::new()
-        .max_message_latency(Duration::from_millis(0))
-        .udp_capacity(256)
-        .simulation_duration(Duration::from_secs(30))
-        .build();
+    let mut sim = many_eventgroups_sim();
 
     let log = Arc::new(Mutex::new(WireSubscribeLog::default()));
     let log_server = Arc::clone(&log);
-
     sim.host("wire_server", move || {
-        let log = Arc::clone(&log_server);
-        async move {
-            let my_ip: std::net::Ipv4Addr =
-                turmoil::lookup("wire_server").to_string().parse().unwrap();
-            let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
-            sd_socket
-                .join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
-            let sd_multicast: std::net::SocketAddr = "239.255.0.1:30490".parse().unwrap();
-
-            let mut buf = [0u8; 65535];
-            let mut last_offer = tokio::time::Instant::now() - Duration::from_secs(10);
-            let mut next_multicast_session_id: u16 = 1;
-            let mut next_unicast_session_id: u16 = 1;
-
-            loop {
-                if last_offer.elapsed() >= Duration::from_secs(1) {
-                    let offer = build_sd_offer_with_session(
-                        TEST_SERVICE_ID,
-                        0x0001,
-                        1,
-                        0,
-                        my_ip,
-                        30509,
-                        3,
-                        next_multicast_session_id,
-                        next_multicast_session_id == 1,
-                        false,
-                    );
-                    next_multicast_session_id += 1;
-                    sd_socket.send_to(&offer, sd_multicast).await?;
-                    last_offer = tokio::time::Instant::now();
-                }
-
-                let Ok(Ok((len, from))) =
-                    tokio::time::timeout(Duration::from_millis(100), sd_socket.recv_from(&mut buf))
-                        .await
-                else {
-                    continue;
-                };
-                let Some((_header, sd_msg)) = parse_sd_message(&buf[..len]) else {
-                    continue;
-                };
-                for entry in &sd_msg.entries {
-                    if entry.entry_type != recentip::wire::SdEntryType::SubscribeEventgroup
-                        || entry.service_id != TEST_SERVICE_ID
-                    {
-                        continue;
-                    }
-                    if entry.ttl == 0 {
-                        log.lock().unwrap().stopped.insert(entry.eventgroup_id);
-                        continue;
-                    }
-                    {
-                        let mut log = log.lock().unwrap();
-                        if !log.stopped.is_empty() {
-                            *log.renewed_after_stop
-                                .entry(entry.eventgroup_id)
-                                .or_default() += 1;
-                        }
-                    }
-                    let ack = build_sd_subscribe_ack_with_session(
-                        entry.service_id,
-                        entry.instance_id,
-                        entry.major_version,
-                        entry.eventgroup_id,
-                        entry.ttl,
-                        next_unicast_session_id,
-                    );
-                    next_unicast_session_id += 1;
-                    sd_socket.send_to(&ack, from).await?;
-                }
-            }
-        }
+        serve_offers_and_ack_subscribes(Arc::clone(&log_server))
     });
 
     sim.client("client", async move {
@@ -235,24 +272,8 @@ fn test_drop_unsubscribes_all_eventgroups_beyond_command_channel_capacity() {
             .await
             .unwrap();
 
-        let proxy = tokio::time::timeout(
-            Duration::from_secs(5),
-            runtime
-                .find(TEST_SERVICE_ID)
-                .instance(InstanceId::Id(0x0001)),
-        )
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
-
-        let mut builder = proxy.subscribe(EventgroupId::new(1).unwrap());
-        for eventgroup in 2..=EVENTGROUP_COUNT {
-            builder = builder.and(EventgroupId::new(eventgroup).unwrap());
-        }
-        let subscription = tokio::time::timeout(Duration::from_secs(5), builder)
-            .await
-            .expect("Subscribe timeout")
-            .expect("Subscribe should succeed");
+        let proxy = find_wire_service(&runtime).await;
+        let subscription = subscribe_eventgroups(&proxy, EVENTGROUP_COUNT).await;
 
         // Drop between two offers so no renewal is in flight
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -278,6 +299,57 @@ fn test_drop_unsubscribes_all_eventgroups_beyond_command_channel_capacity() {
         missing,
         log.renewed_after_stop
     );
+}
+
+/// Dropping a `Subscription` and subscribing again right away on the same fixed local
+/// port succeeds: the runtime applies the dropped subscription's unsubscribes before
+/// the new Subscribe, so the port is free by then.
+///
+/// The dropped subscription holds many eventgroups. Each is a separately queued
+/// unsubscribe that the new Subscribe could overtake if that ordering were lost, so
+/// such a regression fails this test reliably instead of occasionally.
+#[test_log::test]
+fn test_resubscribe_on_fixed_port_right_after_dropping_many_eventgroups_succeeds() {
+    const EVENTGROUP_COUNT: u16 = 200;
+    const CLIENT_PORT: u16 = 49700;
+
+    let mut sim = many_eventgroups_sim();
+    sim.host("wire_server", || {
+        serve_offers_and_ack_subscribes(Arc::default())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let runtime = crate::helpers::turmoil_builder("client")
+            .transport_policy(TransportPolicy::new(vec![
+                TransportPreference::udp().with_port(CLIENT_PORT),
+            ]))
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy = find_wire_service(&runtime).await;
+        let subscription = subscribe_eventgroups(&proxy, EVENTGROUP_COUNT).await;
+
+        drop(subscription);
+        let resubscribed = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.subscribe(EventgroupId::new(1).unwrap()),
+        )
+        .await
+        .expect("Re-subscribe timeout");
+        if let Err(e) = resubscribed {
+            panic!(
+                "re-subscribing on fixed port {CLIENT_PORT} right after dropping a \
+                 {EVENTGROUP_COUNT}-eventgroup subscription must succeed, got: {e}"
+            );
+        }
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
 }
 
 #[test_log::test]
