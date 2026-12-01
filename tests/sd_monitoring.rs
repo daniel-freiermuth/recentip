@@ -786,8 +786,12 @@ fn monitor_sd_survives_full_channel() {
     let buffered_clone = Arc::clone(&buffered);
     let after_burst_clone = Arc::clone(&after_burst);
 
+    // The 110 initial offers do not fit into one 1400-byte SD payload and go out as several
+    // back-to-back SD datagrams. Random link latency would reorder them, and the monitor's
+    // session-regression reboot detection would then expire the burst, so deliver in order.
     let mut sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(30))
+        .max_message_latency(Duration::from_millis(0))
         .build();
 
     sim.host("server", || async {
