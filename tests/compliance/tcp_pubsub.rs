@@ -3,7 +3,7 @@
 //! Tests for TCP-based event delivery in the Publish/Subscribe flow.
 //! These complement the UDP tests in sd_pubsub.rs.
 //!
-//! Run with: cargo test --test tcp_pubsub
+//! Run with: cargo nextest run --features turmoil tcp_pubsub
 //!
 //! # Status
 //!

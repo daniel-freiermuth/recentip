@@ -1,5 +1,5 @@
 //! Turmoil socket implementations for testing.
-//! Enabled automatically during tests or with the `turmoil` feature.
+//! Enabled only with the opt-in `turmoil` feature.
 
 #![allow(clippy::unreachable)]
 

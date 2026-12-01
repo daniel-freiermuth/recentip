@@ -42,7 +42,7 @@
 //!
 //! ## Feature Flags
 //!
-//! - `turmoil` (default): Enables turmoil implementations for testing
+//! - `turmoil` (opt-in, not default): Enables turmoil implementations for testing
 
 use std::future::Future;
 use std::io;

@@ -19,14 +19,15 @@ Key characteristics:
 ### Building and Testing
 
 ```bash
-# Run most tests (~10s) - uses nextest (required)
-cargo nextest run
+# Run most tests (~10s) - uses nextest (required); the simulation suites need
+# the opt-in `turmoil` feature, without it they are silently skipped
+cargo nextest run --features turmoil
 
 # Run all tests including slow tests (~40s)
-cargo nextest run --features slow-tests
+cargo nextest run --features turmoil,slow-tests
 
 # Run with code coverage
-cargo llvm-cov nextest --features slow-tests
+cargo llvm-cov nextest --features turmoil,slow-tests
 
 # Doc tests only
 cargo test --doc
@@ -60,13 +61,13 @@ The `RUNTIME_MUST_SHUTDOWN` custom lint warns when a `SomeIp` might be dropped w
 
 ```bash
 # Run a specific test by name
-cargo nextest run test_name
+cargo nextest run --features turmoil test_name
 
 # Run tests matching a pattern
-cargo nextest run 'test(real_network::)'
+cargo nextest run --features turmoil 'test(real_network::)'
 
 # Run ignored tests (mostly stubs or very slow tests)
-cargo nextest run -- --ignored
+cargo nextest run --features turmoil -- --ignored
 ```
 
 ### Cross-Compilation

@@ -809,8 +809,8 @@ pub enum ConfigWarning {
 
 **Testing with Turmoil**:
 ```bash
-cargo test                    # All tests (uses turmoil by default)
-cargo test --test compliance  # Compliance suite
+cargo nextest run --features turmoil                  # All tests (turmoil is opt-in)
+cargo nextest run --features turmoil -E 'binary(compliance)'  # Compliance suite
 ```
 
 ---

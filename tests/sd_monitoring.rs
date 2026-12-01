@@ -3,7 +3,7 @@
 //! Tests for the `Runtime::monitor_sd()` API which allows applications
 //! to monitor all Service Discovery events on the network.
 //!
-//! Run with: cargo test --test sd_monitoring
+//! Run with: cargo nextest run --features turmoil --test sd_monitoring
 
 use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::prelude::*;
