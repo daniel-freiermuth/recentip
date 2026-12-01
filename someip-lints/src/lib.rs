@@ -279,7 +279,8 @@ mod tests {
     fn ui_tests() {
         ensure_toolchain_library();
         dylint_testing::ui_test(
-            env!("CARGO_PKG_NAME"),
+            // dylint >= 6.4 asserts this matches the library file stem (underscores).
+            &env!("CARGO_PKG_NAME").replace('-', "_"),
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui"),
         );
     }
