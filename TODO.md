@@ -97,7 +97,8 @@ Items not yet scheduled:
 - FindService → OfferService session continuity test
 - TCP eventgroup isolation when an RPC connection exists first: every subsequent TCP subscription to that server reuses the RPC connection (conn_key 0), so events of different eventgroups of the same service are delivered to all of those subscribers (subscribe-first order keeps per-eventgroup connections)
 - `handle_unsubscribe`: `port_still_in_use` compares ports across transports; a UDP sub and a TCP sub of the same service on the same port number keep the UDP endpoint registration alive after the UDP sub is dropped. Filter by transport.
-- SD send path has no datagram-size check: a clustered SD message (e.g. many initial offers in one flush, `src/runtime/event_loop.rs`) may exceed the UDP payload/MTU. Option-index overflow (>256 options) is already handled by splitting in `cluster_sd_actions`
+- `send_stop_offers` (`src/runtime/event_loop.rs`) puts one StopOffer entry per offered service into a single SD message without going through `cluster_sd_actions`: 12 + 16 * N bytes exceeds the 1400-byte UDP payload limit at N = 87 services. Split it like `cluster_sd_actions` does (which now honours the limit); `execute_action` also sends SD messages without a size check
+- Back-to-back multicast SD datagrams (a clustered burst split at the 1400-byte payload limit) that arrive reordered trigger "session regression with reboot flag" reboot detection on the receiver (`src/runtime/state.rs` `check_and_update`), which expires the sender's services. Seen in turmoil with random latency (`monitor_sd_survives_full_channel` now pins latency to 0); decide whether to tolerate small regressions within a short window
 - Sort out hardcoded timings
   - Set turmoils max_message_latency for all tests
   - Offer distance timing

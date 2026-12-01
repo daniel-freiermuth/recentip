@@ -41,7 +41,7 @@ use crate::runtime::{
 };
 use crate::tcp::{ClientTcpMessage, ServerTcpMessage, TcpCleanupRequest, TcpConnectionPool};
 use crate::wire::{
-    Header, MessageType, SD_METHOD_ID, SD_SERVICE_ID, SdEntry, SdEntryType, SdMessage,
+    Header, MessageType, SD_METHOD_ID, SD_SERVICE_ID, SdEntry, SdEntryType, SdMessage, SdOption,
     validate_protocol_version,
 };
 use crate::{OfferedEndpoints, ReturnCode};
@@ -1184,7 +1184,9 @@ fn process_sd_entries(
 /// **Important:** When merging messages, option indices in entries are recalculated to point
 /// to the correct positions in the merged option array. Option indices are `u8` on the wire,
 /// so a message that cannot be merged without an index exceeding 255 starts a new SD message
-/// for the same target instead.
+/// for the same target instead. Likewise, a merge that would push the SD payload past
+/// [`MAX_SD_PAYLOAD_LEN`] starts a new SD message, so clustering never makes a datagram
+/// that needs IP fragmentation.
 pub fn cluster_sd_actions(actions: Vec<Action>) -> Vec<Action> {
     use std::collections::HashMap;
 
@@ -1196,8 +1198,12 @@ pub fn cluster_sd_actions(actions: Vec<Action>) -> Vec<Action> {
             Action::SendSd { message, target } => {
                 let clusters = sd_by_target.entry(target).or_default();
 
-                // Merge into the latest message for this target if every rebased index fits
+                // Merge into the latest message for this target if the merged payload fits
+                // into one UDP datagram and every rebased index fits
                 let merge = clusters.last_mut().and_then(|clustered| {
+                    if !fits_udp_payload(clustered, &message) {
+                        return None;
+                    }
                     let entries = rebase_option_indices(
                         &message.entries,
                         clustered.options.len(),
@@ -1213,8 +1219,9 @@ pub fn cluster_sd_actions(actions: Vec<Action>) -> Vec<Action> {
                             clustered.add_entry(sd_entry);
                         }
                     }
-                    // First message for this target, or the merge would overflow the u8
-                    // option indices: keep it as its own message with its own indices
+                    // First message for this target, or the merge would exceed the UDP
+                    // payload limit or overflow the u8 option indices: keep it as its own
+                    // message with its own indices
                     None => clusters.push(message),
                 }
             }
@@ -1230,6 +1237,18 @@ pub fn cluster_sd_actions(actions: Vec<Action>) -> Vec<Action> {
     }));
 
     other_actions
+}
+
+/// SOME/IP payload limit over UDP (feat_req_someip_318, feat_req_someip_166): SOME/IP
+/// messages must not be fragmented, so a clustered SD payload stays within 1400 bytes.
+const MAX_SD_PAYLOAD_LEN: usize = 1400;
+
+/// Whether appending the entries and options of `message` to `clustered` keeps the SD
+/// payload within [`MAX_SD_PAYLOAD_LEN`].
+fn fits_udp_payload(clustered: &SdMessage, message: &SdMessage) -> bool {
+    let added = message.entries.len() * SdEntry::SIZE
+        + message.options.iter().map(SdOption::size).sum::<usize>();
+    clustered.payload_len() + added <= MAX_SD_PAYLOAD_LEN
 }
 
 /// Rebase the option indices of `entries` by `offset` (the number of options already in the
@@ -1590,7 +1609,7 @@ fn flush_pending_initial_offers(
     let mut actions = Vec::new();
 
     // Build one offer message per pending offer; clustering merges them into as few SD
-    // messages as the u8 option indices allow
+    // messages as the UDP payload limit and the u8 option indices allow
     for key in &state.pending_initial_offers {
         if let Some(offered) = state.offered.get_mut(key) {
             offered.last_offer = tokio::time::Instant::now();
@@ -1686,6 +1705,15 @@ mod tests {
             addr: Ipv4Addr::new(10, 0, 0, last_octet),
             port,
             protocol: L4Protocol::Udp,
+        }
+    }
+
+    /// Smallest serializable option (3 bytes), distinguished by `tag`: 256 of them fit into
+    /// one UDP-sized SD message, so tests can reach the u8 option-index limit.
+    fn tiny_option(tag: u8) -> SdOption {
+        SdOption::Unknown {
+            option_type: tag,
+            data: Bytes::new(),
         }
     }
 
@@ -1919,7 +1947,7 @@ mod tests {
     /// is reached exactly, without clamping.
     #[test_log::test]
     fn cluster_sd_actions_rebases_to_highest_representable_option_index() {
-        let filler: Vec<SdOption> = (0..255u16).map(|port| endpoint(1, port)).collect();
+        let filler: Vec<SdOption> = (0..=254u8).map(tiny_option).collect();
         let first = send_sd(0, vec![ack_entry(1, 0, 1, 0, 0)], filler, TARGET_A);
         let second = send_sd(
             0,
@@ -1967,7 +1995,7 @@ mod tests {
     /// Merging past index 255 must not clamp the rebased index (saturating_add).
     #[test_log::test]
     fn cluster_sd_actions_does_not_clamp_option_index_beyond_255() {
-        let filler: Vec<SdOption> = (0..255u16).map(|port| endpoint(1, port)).collect();
+        let filler: Vec<SdOption> = (0..=254u8).map(tiny_option).collect();
         let first = send_sd(0, vec![ack_entry(1, 0, 1, 0, 0)], filler, TARGET_A);
         let second = send_sd(
             0,
@@ -1979,14 +2007,14 @@ mod tests {
         let clustered = cluster_sd_actions(vec![first, second]);
 
         let resolved = resolved_entries_for(&clustered, TARGET_A);
-        assert_eq!(resolved[&1], vec![&endpoint(1, 0)]);
+        assert_eq!(resolved[&1], vec![&tiny_option(0)]);
         assert_eq!(resolved[&2], vec![&endpoint(2, 2001)]);
     }
 
     /// Merging after 256 options must not wrap the offset back to 0 (`len() as u8`).
     #[test_log::test]
     fn cluster_sd_actions_does_not_wrap_option_offset_at_256() {
-        let filler: Vec<SdOption> = (0..256u16).map(|port| endpoint(1, port)).collect();
+        let filler: Vec<SdOption> = (0..=255u8).map(tiny_option).collect();
         let first = send_sd(0, vec![ack_entry(1, 0, 1, 0, 0)], filler, TARGET_A);
         let second = send_sd(
             0,
@@ -1998,7 +2026,7 @@ mod tests {
         let clustered = cluster_sd_actions(vec![first, second]);
 
         let resolved = resolved_entries_for(&clustered, TARGET_A);
-        assert_eq!(resolved[&1], vec![&endpoint(1, 0)]);
+        assert_eq!(resolved[&1], vec![&tiny_option(0)]);
         assert_eq!(resolved[&2], vec![&endpoint(2, 2000)]);
     }
 
@@ -2012,7 +2040,7 @@ mod tests {
             vec![endpoint(1, 1000)],
             TARGET_A,
         );
-        let second_options: Vec<SdOption> = (0..256u16).map(|port| endpoint(2, port)).collect();
+        let second_options: Vec<SdOption> = (0..=255u8).map(tiny_option).collect();
         let second = send_sd(0, vec![ack_entry(2, 7, 1, 0, 0)], second_options, TARGET_A);
 
         let clustered = cluster_sd_actions(vec![first, second]);
@@ -2024,7 +2052,79 @@ mod tests {
         );
         let resolved = resolved_entries_for(&clustered, TARGET_A);
         assert_eq!(resolved[&1], vec![&endpoint(1, 1000)]);
-        assert_eq!(resolved[&2], vec![&endpoint(2, 7)]);
+        assert_eq!(resolved[&2], vec![&tiny_option(7)]);
+    }
+
+    /// SOME/IP payload limit over UDP (feat_req_someip_318, feat_req_someip_166): the SD
+    /// payload of one message, i.e. everything after the 16-byte SOME/IP header.
+    const UDP_PAYLOAD_LIMIT: usize = 1400;
+
+    /// Opaque option whose serialized size is exactly `size` bytes (3-byte option header).
+    fn option_of_size(size: usize) -> SdOption {
+        SdOption::Unknown {
+            option_type: 0x77,
+            data: vec![0; size - 3].into(),
+        }
+    }
+
+    fn sd_payload_sizes(actions: &[Action]) -> Vec<usize> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SendSd { message, .. } => Some(message.serialize_payload().len()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Boundary: a merge that yields exactly 1400 bytes of SD payload stays one message.
+    #[test_log::test]
+    fn cluster_sd_actions_merges_up_to_udp_payload_limit() {
+        // 12 bytes SD header + 2 entries * 16 + 1344 + 12 option bytes = 1400
+        let first = send_sd(
+            0,
+            vec![ack_entry(1, 0, 1, 0, 0)],
+            vec![option_of_size(1344)],
+            TARGET_A,
+        );
+        let second = send_sd(
+            0,
+            vec![ack_entry(2, 0, 1, 0, 0)],
+            vec![endpoint(2, 2000)],
+            TARGET_A,
+        );
+
+        let clustered = cluster_sd_actions(vec![first, second]);
+
+        assert_eq!(sd_payload_sizes(&clustered), vec![UDP_PAYLOAD_LIMIT]);
+    }
+
+    /// A merge that would yield 1401 bytes of SD payload starts a new message instead.
+    #[test_log::test]
+    fn cluster_sd_actions_does_not_merge_past_udp_payload_limit() {
+        let first = send_sd(
+            0,
+            vec![ack_entry(1, 0, 1, 0, 0)],
+            vec![option_of_size(1345)],
+            TARGET_A,
+        );
+        let second = send_sd(
+            0,
+            vec![ack_entry(2, 0, 1, 0, 0)],
+            vec![endpoint(2, 2000)],
+            TARGET_A,
+        );
+
+        let clustered = cluster_sd_actions(vec![first, second]);
+
+        assert_eq!(
+            sd_payload_sizes(&clustered).len(),
+            2,
+            "1401 bytes must be split"
+        );
+        let resolved = resolved_entries_for(&clustered, TARGET_A);
+        assert_eq!(resolved[&1], vec![&option_of_size(1345)]);
+        assert_eq!(resolved[&2], vec![&endpoint(2, 2000)]);
     }
 
     #[allow(clippy::expect_used)]
@@ -2047,13 +2147,9 @@ mod tests {
         }
     }
 
-    /// 130 services offering UDP + TCP need 260 endpoint options: the initial-offer flush
-    /// must not let option indices wrap, so every Offer still advertises its own ports.
+    /// State offering `services` services with UDP + TCP endpoints, all pending initial offers.
     #[allow(clippy::expect_used)]
-    #[tokio::test]
-    async fn flush_pending_initial_offers_keeps_option_indices_beyond_255() {
-        const SERVICES: u16 = 130;
-        let config = test_config();
+    fn udp_tcp_offering_state(config: &RuntimeConfig, services: u16) -> RuntimeState {
         let (client_rpc_tx, _) = mpsc::channel(1);
         let mut state = RuntimeState::new(
             "127.0.0.1:30490".parse().expect("valid addr"),
@@ -2062,7 +2158,7 @@ mod tests {
             config.clone(),
         );
         let (requests_tx, _requests_rx) = mpsc::channel(1);
-        for service_id in 0..SERVICES {
+        for service_id in 0..services {
             let key = ServiceKey {
                 service_id,
                 instance_id: 1,
@@ -2087,10 +2183,24 @@ mod tests {
             state.pending_initial_offers.push(key);
         }
 
-        let actions = flush_pending_initial_offers(&config, &mut state).expect("offers flushed");
+        state
+    }
 
+    /// Offer `services` services with UDP + TCP endpoints and flush them as initial offers.
+    #[allow(clippy::expect_used)]
+    fn flush_udp_tcp_offers(config: &RuntimeConfig, services: u16) -> Vec<Action> {
+        let mut state = udp_tcp_offering_state(config, services);
+        flush_pending_initial_offers(config, &mut state).expect("offers flushed")
+    }
+
+    /// Every service `0..services` is offered exactly with its own UDP and TCP endpoints.
+    fn assert_each_service_advertises_own_endpoints(
+        config: &RuntimeConfig,
+        actions: &[Action],
+        services: u16,
+    ) {
         let mut offered_ports = std::collections::HashMap::new();
-        for action in &actions {
+        for action in actions {
             assert!(
                 matches!(action, Action::SendSd { .. }),
                 "only SendSd expected"
@@ -2103,8 +2213,8 @@ mod tests {
                 offered_ports.insert(entry.service_id, referenced_options(message, entry));
             }
         }
-        assert_eq!(offered_ports.len(), usize::from(SERVICES));
-        for service_id in 0..SERVICES {
+        assert_eq!(offered_ports.len(), usize::from(services));
+        for service_id in 0..services {
             let unicast = config.unicast_ip();
             assert_eq!(
                 offered_ports[&service_id],
@@ -2176,5 +2286,71 @@ mod tests {
             "port {} must be free once close_udp_rpc_sockets returned: {rebind:?}",
             endpoint.port()
         );
+    }
+
+    /// 130 services offering UDP + TCP need 260 endpoint options: the initial-offer flush
+    /// must not let option indices wrap, so every Offer still advertises its own ports.
+    #[tokio::test]
+    async fn flush_pending_initial_offers_keeps_option_indices_beyond_255() {
+        const SERVICES: u16 = 130;
+        let config = test_config();
+
+        let actions = flush_udp_tcp_offers(&config, SERVICES);
+
+        assert_each_service_advertises_own_endpoints(&config, &actions, SERVICES);
+    }
+
+    /// 37 UDP + TCP offers take 12 + 37 * 40 = 1492 bytes of SD payload: the initial-offer
+    /// flush must split them so no multicast SD datagram exceeds the UDP payload limit
+    /// (and IP fragmentation).
+    #[tokio::test]
+    async fn flush_pending_initial_offers_keeps_sd_payload_within_udp_limit() {
+        const SERVICES: u16 = 37;
+        let config = test_config();
+
+        let actions = flush_udp_tcp_offers(&config, SERVICES);
+
+        let sizes = sd_payload_sizes(&actions);
+        assert!(
+            sizes.iter().all(|&size| size <= UDP_PAYLOAD_LIMIT),
+            "SD payload sizes {sizes:?} exceed {UDP_PAYLOAD_LIMIT} bytes"
+        );
+        assert_each_service_advertises_own_endpoints(&config, &actions, SERVICES);
+    }
+
+    /// A batch split into several multicast SD messages is built with one flags byte, but each
+    /// message draws its session ID when sent. When the multicast counter wraps inside the
+    /// batch, the message after 0xFFFF must not carry the reboot flag (feat_req_someipsd_41),
+    /// or receivers see 0xFFFF → 1 with reboot set and detect a reboot (feat_req_someipsd_764).
+    #[allow(clippy::expect_used)]
+    #[tokio::test]
+    async fn split_sd_batch_across_session_wraparound_does_not_signal_reboot() {
+        let config = test_config();
+        let mut state = udp_tcp_offering_state(&config, 37);
+        for _ in 1..0xFFFFu16 {
+            state.next_multicast_session_id();
+        }
+        let actions = flush_pending_initial_offers(&config, &mut state).expect("offers flushed");
+        assert_eq!(
+            actions.len(),
+            2,
+            "precondition: batch split into two SD messages"
+        );
+
+        let mut receiver = crate::runtime::state::PeerChannelSession::default();
+        let mut sent = Vec::new();
+        for action in actions {
+            let Action::SendSd { mut message, .. } = action else {
+                continue;
+            };
+            let session_id = state.next_sd_session_id(&mut message);
+            let reboot = message.flags & SdMessage::FLAG_REBOOT != 0;
+            sent.push((session_id, reboot));
+            assert!(
+                !receiver.check_and_update(session_id, reboot),
+                "receiver detected a false reboot; sent (session, reboot): {sent:?}"
+            );
+        }
+        assert_eq!(sent, vec![(0xFFFF, true), (1, false)]);
     }
 }
