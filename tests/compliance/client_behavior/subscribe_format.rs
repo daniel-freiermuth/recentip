@@ -1157,21 +1157,20 @@ fn subscribe_reuses_endpoint_port_after_resubscribe() {
     }
 }
 
-/// TCP version: Verify that client reuses TCP connection port across subscribe/unsubscribe/resubscribe cycles.
+/// TCP version: Verify per-subscription TCP connections across subscribe/unsubscribe/resubscribe cycles.
 ///
 /// Setup (matches lib-level multi_eventgroup_subscription_lifecycle test):
 /// - Wire-level server offers TCP-only service with 4 eventgroups
 /// - Client subscribes to EG1+EG2 (sub1) and EG3+EG4 (sub2), server captures TCP endpoint ports
 /// - Client drops sub1 (sends StopSubscribe for EG1+EG2)
 /// - Client re-subscribes to EG1+EG2
-/// - Server verifies same TCP endpoint port is used in re-subscription
+/// - Server verifies each subscription uses one endpoint for all its eventgroups and that
+///   the re-subscription does not share sub2's connection
 ///
-/// This tests TCP connection/port reuse behavior which is important for:
-/// - Efficient resource usage (avoiding connection churn)
-/// - Consistent endpoint identity
-/// - Connection state preservation
+/// The re-subscription is not expected to reuse sub1's port: sub1's connection is closed
+/// on drop, so the re-subscription cannot receive events the server still sends there.
 #[test_log::test]
-fn subscribe_tcp_reuses_endpoint_port_after_resubscribe() {
+fn subscribe_tcp_resubscribe_keeps_per_subscription_connections() {
     covers!(feat_req_someipsd_431);
 
     use std::sync::Mutex;
@@ -1525,25 +1524,10 @@ fn subscribe_tcp_reuses_endpoint_port_after_resubscribe() {
         "Different TCP subscriptions should use different connection ports"
     );
 
-    // TCP connection slot reuse behavior:
-    // Each subscription gets a unique "slot" (conn_key) for event routing purposes.
-    // When sub1 (slot 0) is dropped and resub1 is created, resub1 gets the smallest
-    // available slot, which is slot 0 (the freed slot from sub1).
-    //
-    // This ensures correct event routing: events on each connection only go to
-    // subscriptions with matching tcp_conn_key.
-    //
-    // Port assignment follows slot assignment - resub1 reuses sub1's original port.
-    assert_eq!(
-        resub1[0], sub1[0],
-        "TCP Resub1 should reuse sub1's freed slot (port)"
-    );
+    // Each subscription routes events by its own connection (tcp_conn_key), so the
+    // re-subscription must not share sub2's connection.
     assert_ne!(
         resub1[0], sub2[0],
         "TCP Resub1 should NOT share connection with sub2 (different slots)"
-    );
-    eprintln!(
-        "TCP slot reuse verified: Resub1 reuses freed slot/port {} (same as original sub1)",
-        resub1[0]
     );
 }
