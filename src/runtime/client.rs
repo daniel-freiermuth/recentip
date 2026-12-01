@@ -1069,7 +1069,7 @@ pub fn handle_incoming_notification(
             }
             delivered.push(sub.subscription_id);
 
-            let _ = sub.events_tx.try_send(event.clone());
+            deliver_event(&sub.events_tx, &event, from);
         }
     }
 
@@ -1078,8 +1078,25 @@ pub fn handle_incoming_notification(
     // all listeners for this service/instance combination
     for (key, events_tx) in &state.static_listeners {
         if key.service_id == header.service_id {
-            let _ = events_tx.try_send(event.clone());
+            deliver_event(events_tx, &event, from);
         }
+    }
+}
+
+/// Hand an event to an application channel; a full channel drops only this event.
+fn deliver_event(events_tx: &mpsc::Sender<Event>, event: &Event, from: SocketAddrV4) {
+    match events_tx.try_send(event.clone()) {
+        Ok(()) => {}
+        Err(TrySendError::Full(dropped)) => tracing::warn!(
+            "Event channel full, dropping event {:04x} from {}",
+            dropped.event_id.value(),
+            from
+        ),
+        Err(TrySendError::Closed(dropped)) => tracing::debug!(
+            "Event channel closed, dropping event {:04x} from {}",
+            dropped.event_id.value(),
+            from
+        ),
     }
 }
 

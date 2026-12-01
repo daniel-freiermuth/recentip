@@ -727,7 +727,18 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
                     if let Some(tcp) = &offered.tcp {
                         // Non-blocking send - channel might be full or closed
                         // Send (peer_ip, server_ports) tuple
-                        let _ = tcp.close_peer_tx.try_send((peer, server_ports.clone()));
+                        match tcp.close_peer_tx.try_send((peer, server_ports.clone())) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => tracing::warn!(
+                                "TCP close-peer channel full, not resetting server connections from {} (ports {:?})",
+                                peer,
+                                server_ports
+                            ),
+                            Err(mpsc::error::TrySendError::Closed(_)) => tracing::debug!(
+                                "TCP close-peer channel closed, not resetting server connections from {}",
+                                peer
+                            ),
+                        }
                     }
                 }
             }
@@ -1638,7 +1649,15 @@ async fn send_stop_offers<U: UdpSocket>(
 
     let session_id = state.next_multicast_session_id();
     let data = msg.serialize(session_id);
-    let _ = sd_socket.send_to(&data, config.sd_multicast_addr()).await;
+    let target = config.sd_multicast_addr();
+    if let Err(e) = sd_socket.send_to(&data, target).await {
+        tracing::warn!(
+            "Failed to send shutdown StopOffer for {} service(s) to {}: {}; peers keep them until TTL expiry",
+            state.offered.len(),
+            target,
+            e
+        );
+    }
 }
 
 // ============================================================================

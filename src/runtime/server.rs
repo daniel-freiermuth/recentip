@@ -55,6 +55,7 @@ use std::net::SocketAddrV4;
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -671,34 +672,64 @@ pub fn handle_incoming_request(
     let uses_exception = offering.method_config.uses_exception(header.method_id);
 
     // Send request to the offering handle
-    if offering
-        .requests_tx
-        .try_send(ServiceRequest::MethodCall {
-            method_id: header.method_id,
-            payload,
-            client: from,
-            transport,
-            response: response_tx,
-        })
-        .is_ok()
-    {
-        // Track this pending response - will be polled in the main loop
-        let context = PendingServerResponse {
-            service_id: header.service_id,
-            method_id: header.method_id,
-            client_id: header.client_id,
-            session_id: header.session_id,
-            interface_version: header.interface_version,
-            client_addr: from,
-            uses_exception,
-            rpc_transport,
-        };
-        Some(Action::TrackServerResponse {
-            context,
-            receiver: response_rx,
-        })
-    } else {
-        None
+    match offering.requests_tx.try_send(ServiceRequest::MethodCall {
+        method_id: header.method_id,
+        payload,
+        client: from,
+        transport,
+        response: response_tx,
+    }) {
+        Ok(()) => {
+            // Track this pending response - will be polled in the main loop
+            let context = PendingServerResponse {
+                service_id: header.service_id,
+                method_id: header.method_id,
+                client_id: header.client_id,
+                session_id: header.session_id,
+                interface_version: header.interface_version,
+                client_addr: from,
+                uses_exception,
+                rpc_transport,
+            };
+            Some(Action::TrackServerResponse {
+                context,
+                receiver: response_rx,
+            })
+        }
+        Err(e) => {
+            match e {
+                TrySendError::Full(_) => tracing::warn!(
+                    "Rejecting request for {:04x}:{:04x} from {}: application request channel full",
+                    header.service_id,
+                    header.method_id,
+                    from
+                ),
+                TrySendError::Closed(_) => tracing::debug!(
+                    "Rejecting request for {:04x}:{:04x} from {}: application request channel closed",
+                    header.service_id,
+                    header.method_id,
+                    from
+                ),
+            }
+
+            // Answer instead of letting the client time out.
+            let response_data = build_response(
+                header.service_id,
+                header.method_id,
+                header.client_id,
+                header.session_id,
+                header.interface_version,
+                ReturnCode::NotReady,
+                &[],
+                uses_exception,
+            );
+            Some(Action::SendServerMessage {
+                service_key: *service_key,
+                data: response_data,
+                target: from,
+                transport,
+            })
+        }
     }
 }
 
@@ -736,13 +767,28 @@ pub fn handle_incoming_fire_forget(
         return;
     }
 
-    // Send fire-and-forget request to the offering handle (no response channel)
-    let _ = offered.requests_tx.try_send(ServiceRequest::FireForget {
+    // Send fire-and-forget request to the offering handle (no response channel).
+    // Per feat_req_someip_654 there is no error response; log the drop instead.
+    match offered.requests_tx.try_send(ServiceRequest::FireForget {
         method_id: header.method_id,
         payload,
         client: from,
         transport,
-    });
+    }) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => tracing::warn!(
+            "Dropping fire-and-forget request {:04x}:{:04x} from {}: application request channel full",
+            header.service_id,
+            header.method_id,
+            from
+        ),
+        Err(TrySendError::Closed(_)) => tracing::debug!(
+            "Dropping fire-and-forget request {:04x}:{:04x} from {}: application request channel closed",
+            header.service_id,
+            header.method_id,
+            from
+        ),
+    }
     // No response tracking needed - fire and forget
 }
 

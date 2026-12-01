@@ -160,6 +160,73 @@ fn no_error_response_for_fire_and_forget() {
     sim.run().unwrap();
 }
 
+/// A server whose application stops draining its request channel must answer
+/// instead of going silent: method calls get `E_NOT_READY`. Subscriptions stay
+/// auto-accepted (publish-only servers never call `next()`, see
+/// docs/examples/pubsub.md), so a new subscriber is still ACKed; only the
+/// application notification is lost (and logged).
+#[test_log::test]
+fn full_request_channel_rejects_calls_but_accepts_subscriptions() {
+    // Capacity of the offering's request channel (src/runtime/server.rs).
+    const REQUEST_CHANNEL_CAPACITY: usize = 64;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    // Server never polls its offering, so the request channel fills up.
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let _offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let proxy = tokio::time::timeout(Duration::from_secs(5), runtime.find(TEST_SERVICE_ID))
+            .await
+            .expect("Discovery timeout")
+            .expect("Service available");
+
+        let method = MethodId::new(0x0010).unwrap();
+        for _ in 0..REQUEST_CHANNEL_CAPACITY {
+            proxy.fire_and_forget(method, b"fill").await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method, b"req"))
+            .await
+            .expect("Server must answer instead of letting the call time out")
+            .expect("Call should yield a response");
+        assert_eq!(response.return_code, ReturnCode::NotReady);
+
+        let eventgroup = EventgroupId::new(0x0001).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+            .await
+            .expect("Subscribe timeout");
+        assert!(
+            result.is_ok(),
+            "Subscription must stay accepted when only the application notification is lost"
+        );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 // ============================================================================
 // Return Code Tests
 // ============================================================================
