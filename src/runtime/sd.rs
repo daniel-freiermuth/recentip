@@ -58,6 +58,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
 
 use super::state::{
@@ -571,8 +572,45 @@ pub fn handle_subscribe_request(
         };
 
         // Check if this client already has a subscription - if so, update the expiration
+        let is_new_subscription = state
+            .server_subscribers
+            .get(&sub_key)
+            .is_none_or(|subs| !subs.iter().any(|s| s.endpoint == client_endpoint));
+
+        // Only notify the application of NEW subscriptions, not renewals
+        // This prevents spurious ServiceEvent::Subscribe for offer-triggered renewals.
+        // Subscriptions are auto-accepted and the protocol-level subscriber list is
+        // authoritative: publish-only servers never drain `ServiceOffering::next()`,
+        // so a lost notification is logged but never turns into a NACK.
+        if is_new_subscription {
+            match offered
+                .requests_tx
+                .try_send(super::command::ServiceRequest::Subscribe {
+                    eventgroup_id: entry.eventgroup_id,
+                    client: client_endpoint,
+                    transport,
+                }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => tracing::warn!(
+                    "Dropping subscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
+                     application request channel full (subscription still accepted)",
+                    entry.service_id,
+                    entry.instance_id,
+                    entry.eventgroup_id,
+                    client_endpoint
+                ),
+                Err(TrySendError::Closed(_)) => tracing::debug!(
+                    "Dropping subscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
+                     application request channel closed (subscription still accepted)",
+                    entry.service_id,
+                    entry.instance_id,
+                    entry.eventgroup_id,
+                    client_endpoint
+                ),
+            }
+        }
+
         let subscribers = state.server_subscribers.entry(sub_key).or_default();
-        let is_new_subscription = !subscribers.iter().any(|s| s.endpoint == client_endpoint);
 
         if let Some(existing) = subscribers
             .iter_mut()
@@ -606,18 +644,6 @@ pub fn handle_subscribe_request(
                 transport,
                 entry.ttl
             );
-        }
-
-        // Only notify the application of NEW subscriptions, not renewals
-        // This prevents spurious ServiceEvent::Subscribe for offer-triggered renewals
-        if is_new_subscription {
-            let _ = offered
-                .requests_tx
-                .try_send(super::command::ServiceRequest::Subscribe {
-                    eventgroup_id: entry.eventgroup_id,
-                    client: client_endpoint,
-                    transport,
-                });
         }
 
         let mut ack = SdMessage::new(state.sd_flags(true));
@@ -738,13 +764,33 @@ pub fn handle_unsubscribe_request(
             return;
         };
 
-        let _ = offered
+        // StopSubscribe has no negative acknowledgement: the subscriber is removed
+        // regardless, but a lost application notification must not go unnoticed.
+        match offered
             .requests_tx
             .try_send(super::command::ServiceRequest::Unsubscribe {
                 eventgroup_id: entry.eventgroup_id,
                 client: client_endpoint,
                 transport,
-            });
+            }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => tracing::warn!(
+                "Dropping unsubscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
+                 application request channel full",
+                entry.service_id,
+                entry.instance_id,
+                entry.eventgroup_id,
+                client_endpoint
+            ),
+            Err(TrySendError::Closed(_)) => tracing::debug!(
+                "Dropping unsubscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
+                 application request channel closed",
+                entry.service_id,
+                entry.instance_id,
+                entry.eventgroup_id,
+                client_endpoint
+            ),
+        }
 
         // Remove the subscriber
         let sub_key = SubscriberKey {
