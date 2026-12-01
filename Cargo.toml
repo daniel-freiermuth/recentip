@@ -25,9 +25,12 @@ include = [
 # Configure docs.rs to checkout git submodules
 [package.metadata.docs.rs]
 git-submodules = true
+# `turmoil` is opt-in; enable it so `SomeIpBuilder::start_turmoil` is documented.
+features = ["turmoil"]
 
 [features]
-default = ["turmoil"]
+# `turmoil` is a test-only network simulator; production builds must not pull it in.
+default = []
 turmoil = ["dep:turmoil"]
 slow-tests = []
 
@@ -58,6 +61,11 @@ serde_json = "1"
 [[test]]
 name = "api_tests"
 path = "tests/api_tests.rs"
+required-features = ["turmoil"]
+
+[[test]]
+name = "sd_monitoring"
+path = "tests/sd_monitoring.rs"
 required-features = ["turmoil"]
 
 [lints.rust]

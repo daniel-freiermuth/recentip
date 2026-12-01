@@ -141,6 +141,7 @@ Items not yet scheduled:
 
 - Session ID & Reboot Flag compliance is **complete** - all core detection working
 - Subscribe clustering implemented with 50ms batching window
+- `turmoil` feature is opt-in (`default = []`): run the simulation suites with `cargo nextest run --features turmoil`; CI's `no-default-features` job guards the production build
 - Reboot detection uses threshold of 100 to tolerate out-of-order delivery
 - **Session zero rejection** implemented (`sd_session_zero_rejected` passing)
 - **Server-side client reboot detection** implemented (server expires subscriptions on client reboot/session regression)

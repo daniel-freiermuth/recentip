@@ -45,14 +45,14 @@ The library heavily leverages [turmoil](https://docs.rs/turmoil) for determinist
 - API behavior tests for non-spec behavior.
 
 ```bash
-# Run most tests (~15s)
-cargo nextest run
+# Run most tests (~15s); the simulation suites need the opt-in `turmoil` feature
+cargo nextest run --features turmoil
 
 # Run all tests (~15s)
-cargo nextest run --cargo-profile fast-release --features slow-tests
+cargo nextest run --cargo-profile fast-release --features turmoil,slow-tests
 
 # Generate coverage report
-cargo llvm-cov nextest --features slow-tests
+cargo llvm-cov nextest --features turmoil,slow-tests
 
 # Doc tests
 cargo test --doc

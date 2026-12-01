@@ -886,7 +886,7 @@ fn request_id_reusable_after_response() {
 /// request/response cycle works correctly across session ID rollover.
 ///
 /// NOTE: This test is slow (~5 minutes) because it makes 65536+ RPC calls.
-/// Run with `cargo test --features slow-tests` to include it.
+/// Run with `cargo nextest run --features turmoil,slow-tests` to include it.
 #[test_log::test]
 #[cfg(feature = "slow-tests")]
 fn session_id_wraps_to_0001_not_0000() {

@@ -3,7 +3,7 @@
 //! Tests for the 45 Publish/Subscribe requirements in someip-sd.rst section
 //! "Publish/Subscribe with RECENT/IP and RECENT/IP-SD".
 //!
-//! Run with: cargo test --test sd_pubsub
+//! Run with: cargo nextest run --features turmoil sd_pubsub
 //!
 //! # Requirement Categories
 //!
