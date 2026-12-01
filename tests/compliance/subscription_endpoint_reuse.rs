@@ -2155,7 +2155,7 @@ fn tcp_subscription_and_rpc_share_single_connection() {
 /// Mirror of `tcp_subscription_and_rpc_share_single_connection` but with the
 /// order of operations swapped: the RPC call is made **before** subscribing.
 ///
-/// The RPC call opens the TCP connection first (subscription_id = 0 / RPC slot).
+/// The RPC call opens the TCP connection first (in the first subscription slot).
 /// The subsequent `subscribe()` must detect the existing connection and reuse it
 /// rather than opening a second TCP connection to the same server endpoint.
 /// Only one connection should be observed by the server in total.
