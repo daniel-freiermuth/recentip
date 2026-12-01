@@ -1,0 +1,12 @@
+# Keep workflow action pins current so runtime deprecations (e.g. the
+# Node 20 removal from Actions runners) arrive as PRs instead of breakage.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
