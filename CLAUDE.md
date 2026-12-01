@@ -222,7 +222,7 @@ See `TODO.md` for full details and test status.
 
 - **`Cargo.toml`** - Features: `turmoil` (default), `slow-tests`
 - **`build.rs`** - Generates compliance docs for rustdoc from spec-data
-- **`.gitlab-ci.yml`** - CI pipeline (check, test, build stages)
+- **`.github/workflows/`** - CI (GitHub Actions only): `ci.yml` (lint, test, docs, coverage, QNX, release build, PR-diff mutants), `mutation-full.yml` (weekly full mutation run)
 - **`.config/nextest.toml`** - Test execution configuration
 - **`src/lib.rs`** - Entry point, exports, extensive internal documentation
 - **`DESIGN.md`** - Deep design rationale and protocol analysis

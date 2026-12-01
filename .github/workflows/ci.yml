@@ -1,7 +1,9 @@
-# GitHub Actions CI — mirrors the pipeline in .gitlab-ci.yml
+# GitHub Actions CI — the project's only CI pipeline
 #
 # Triggers: push to main, pull requests
-# Jobs: fmt, clippy, no-default-features, test (nextest + llvm-cov), doc-test, requirement-coverage, qnx-check, build-release
+# Jobs: fmt, clippy, no-default-features, test (nextest + llvm-cov), doc-test, docs, requirement-coverage,
+#       qnx-check, build-release, mutation-test-diff
+# Full mutation run (weekly + manual): mutation-full.yml
 
 name: CI
 
