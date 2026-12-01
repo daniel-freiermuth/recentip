@@ -1,4 +1,5 @@
 #![feature(rustc_private)]
+#![feature(default_field_values)]
 #![warn(unused_extern_crates)]
 
 //! # SOME/IP Runtime Custom Lints
@@ -14,6 +15,7 @@
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_lint;
+extern crate rustc_lint_defs;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
@@ -23,7 +25,7 @@ use rustc_hir::intravisit::{walk_body, walk_expr, Visitor};
 use rustc_hir::{Expr, ExprKind, HirId, LetStmt, PatKind, QPath};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_middle::ty::{Ty, TyKind};
-use rustc_session::declare_lint_pass;
+use rustc_lint_defs::declare_lint_pass;
 use rustc_span::Span;
 
 dylint_linting::dylint_library!();
@@ -41,7 +43,7 @@ pub fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint
 // RUNTIME_SHUTDOWN_REQUIRED LINT
 // ============================================================================
 
-rustc_session::declare_lint! {
+rustc_lint_defs::declare_lint! {
     /// ### What it does
     ///
     /// Checks for `someip_runtime::Runtime` variables that are not explicitly
