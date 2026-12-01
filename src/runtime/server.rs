@@ -115,7 +115,7 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
     // increasing: neither StopOffer + re-offer nor ports pre-occupied by other
     // processes can cause a collision with a still-running service.
     //
-    // The scan covers the entire remaining port space (up to u16::MAX–1),
+    // The scan covers the unprivileged port space (FIRST_AUTO_PORT..=u16::MAX),
     // failing only if every port in that range is occupied.
 
     // Create UDP transport if configured
@@ -128,20 +128,16 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
 
         if udp.is_none() {
             if port == 0 {
-                // Auto-port: scan forward with wrap-around through the entire
-                // port space until a free port is found (or a full circle fails).
-                // Wraps u16::MAX → 1, skipping port 0. Gives up only when every
-                // port has been tried once.
-                let scan_start = state.next_server_rpc_port;
+                // Auto-port: scan forward with wrap-around through the
+                // unprivileged port space until a free port is found (or a
+                // full circle fails). Wraps u16::MAX → FIRST_AUTO_PORT so
+                // privileged/well-known ports are never auto-assigned.
+                let scan_start = auto_port_candidate(state.next_server_rpc_port);
+                state.next_server_rpc_port = scan_start;
                 let mut bound = false;
                 loop {
                     let candidate = state.next_server_rpc_port;
-                    // Advance counter: wrap MAX→1, skip 0
-                    let next = if candidate == u16::MAX {
-                        1
-                    } else {
-                        candidate + 1
-                    };
+                    let next = next_auto_port(candidate);
                     let rpc_addr = SocketAddrV4::new(*state.local_endpoint.ip(), candidate);
                     match U::bind(rpc_addr).await {
                         Ok(rpc_socket) => {
@@ -225,16 +221,13 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
     // Create TCP transport if configured
     if let Some(port) = offer_config.tcp_port {
         if port == 0 {
-            // Auto-port: scan forward with wrap-around.
-            let scan_start = state.next_server_rpc_port;
+            // Auto-port: scan forward with wrap-around (see UDP above).
+            let scan_start = auto_port_candidate(state.next_server_rpc_port);
+            state.next_server_rpc_port = scan_start;
             let mut bound = false;
             loop {
                 let candidate = state.next_server_rpc_port;
-                let next = if candidate == u16::MAX {
-                    1
-                } else {
-                    candidate + 1
-                };
+                let next = next_auto_port(candidate);
                 let rpc_addr = SocketAddrV4::new(*state.local_endpoint.ip(), candidate);
                 match L::bind(rpc_addr).await {
                     Ok(listener) => {
@@ -1004,5 +997,49 @@ pub async fn close_udp_rpc_sockets(state: &mut RuntimeState) {
         if let Err(e) = socket.task.await {
             tracing::warn!("UDP RPC socket task on port {} failed: {}", port, e);
         }
+    }
+}
+
+/// Lowest port the auto-port scan hands out. Ports below this are privileged
+/// on Linux/QNX by default (binding fails with `PermissionDenied` for
+/// unprivileged processes) and are well-known ports reserved for system
+/// services, so auto-assigned RPC endpoints never use them.
+const FIRST_AUTO_PORT: u16 = 1024;
+
+/// Normalize the auto-port counter to a valid scan candidate.
+fn auto_port_candidate(counter: u16) -> u16 {
+    counter.max(FIRST_AUTO_PORT)
+}
+
+/// Next auto-port candidate after `candidate`, wrapping `u16::MAX` back to
+/// [`FIRST_AUTO_PORT`].
+const fn next_auto_port(candidate: u16) -> u16 {
+    if candidate == u16::MAX {
+        FIRST_AUTO_PORT
+    } else {
+        candidate + 1
+    }
+}
+
+#[cfg(test)]
+mod auto_port_tests {
+    use super::*;
+
+    #[test]
+    fn wrap_after_max_skips_privileged_ports() {
+        assert_eq!(next_auto_port(u16::MAX), 1024);
+    }
+
+    #[test]
+    fn counter_in_privileged_range_starts_at_first_unprivileged_port() {
+        assert_eq!(auto_port_candidate(1), 1024);
+        assert_eq!(auto_port_candidate(0), 1024);
+        assert_eq!(auto_port_candidate(30491), 30491);
+    }
+
+    #[test]
+    fn scan_advances_by_one_below_max() {
+        assert_eq!(next_auto_port(30491), 30492);
+        assert_eq!(next_auto_port(u16::MAX - 1), u16::MAX);
     }
 }

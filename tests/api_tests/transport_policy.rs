@@ -36,7 +36,7 @@
 //! | `any_port_two_service_ids_same_host_share_one_port` | two different service IDs on one host → share one UDP port (service_id in RPC header routes unambiguously), client also uses one source port for both |
 //! | `any_port_same_instance_different_major_use_separate_ports` | same service_id + instance_id, different major versions → server uses separate ports (no version in RPC header), client reuses one source port |
 //! | `stop_offer_then_reoffer_new_instance_does_not_collide` | offer inst-1 + inst-2, stop inst-1, offer inst-3 → inst-3 must not collide with inst-2 |
-//! | `offer_succeeds_when_auto_port_is_preoccupied` | ports 30491–65534 pre-bound + 65535 consumed by runtime’s ephemeral client-RPC socket → `offer()` wraps around and binds on port 1 |
+//! | `offer_succeeds_when_auto_port_is_preoccupied` | ports 30491–65534 pre-bound + 65535 consumed by runtime’s ephemeral client-RPC socket → `offer()` wraps around and binds on port 1024 (never a privileged port) |
 //! | `server_fixed_port_two_servers_same_port` | two services on the **same** host both bind via `udp_port(N)` → socket is shared, both succeed, client discovers both at port N |
 //! | `server_fixed_port_same_service_id_different_instance_fails` | same service_id, two instances, same `udp_port(N)` → second offer fails (`AddrInUse`; no instance_id in RPC header) |
 //! | `server_fixed_port_same_service_id_different_major_fails` | same service_id, two major versions, same `udp_port(N)` → second offer fails (`AddrInUse`; no version in RPC header) |
@@ -2347,7 +2347,7 @@ fn stop_offer_then_reoffer_new_instance_does_not_collide() {
 /// (`SD_port + 1 = 30491`) and previously did NOT retry on `AddrInUse`.
 ///
 /// Fixed: when `port == 0` (auto-assign), the runtime now scans forward
-/// with wrap-around (`u16::MAX` → 1), skipping each `AddrInUse` port.
+/// with wrap-around (`u16::MAX` → 1024), skipping each `AddrInUse` port.
 ///
 /// Repro:
 /// 1. Pre-bind UDP ports 30491–65534 on the simulated host (`30491..u16::MAX`,
@@ -2357,7 +2357,8 @@ fn stop_offer_then_reoffer_new_instance_does_not_collide() {
 ///    occupied) and assigns port 65535 to that socket.
 /// 3. Call `offer()` with auto-port (udp port 0). The runtime scans
 ///    30491→65534 (`AddrInUse` from step 1), then 65535 (`AddrInUse`
-///    from step 2), wraps to port 1, and binds there.
+///    from step 2), wraps to port 1024 (skipping the privileged ports
+///    1–1023, which an unprivileged process cannot bind), and binds there.
 ///
 /// Port ranges for auto-assign:
 /// - 1–1023: privileged (requires root/CAP_NET_BIND_SERVICE)
@@ -2374,9 +2375,9 @@ fn offer_succeeds_when_auto_port_is_preoccupied() {
         // This saturates turmoil's ephemeral pool (49152..65534), so when
         // start_turmoil() opens the client-RPC socket with bind(ip, 0),
         // turmoil auto-assigns port 65535.  With all of 30491..65535
-        // consumed, the auto-port scan wraps around to port 1.
+        // consumed, the auto-port scan wraps around to port 1024.
         let mut _guards: Vec<turmoil::net::UdpSocket> = Vec::new();
-        for port in 30491u16..60000 {
+        for port in 30491u16..u16::MAX {
             let sock = turmoil::net::UdpSocket::bind(format!("0.0.0.0:{port}"))
                 .await
                 .unwrap_or_else(|e| panic!("pre-bind port {port} failed: {e}"));
@@ -2387,19 +2388,24 @@ fn offer_succeeds_when_auto_port_is_preoccupied() {
         let runtime = crate::helpers::start_turmoil_runtime("server").await;
 
         // All ports 30491..65535 are now occupied (pre-binds + client-RPC socket);
-        // the runtime wraps around and succeeds on port 1.
+        // the runtime wraps around and succeeds on port 1024.
         let _offering = runtime
             .offer(PORT_PREOCCUPIED_SVC, InstanceId::Id(1))
             .version(SVC_VERSION.0, SVC_VERSION.1)
             .udp()
             .start()
             .await
-            .expect("offer must succeed: wrap-around finds port 1");
+            .expect("offer must succeed: wrap-around finds port 1024");
 
-        let _another_sock = turmoil::net::UdpSocket::bind(format!("0.0.0.0:0"))
-            .await
-            .unwrap_or_else(|e| panic!("additional bind failed: {e}"));
-
+        // The wrap must land on the first unprivileged port, never on a
+        // privileged one: port 1 stays free, port 1024 is held by the offer.
+        let port_1 = turmoil::net::UdpSocket::bind("0.0.0.0:1").await;
+        assert!(port_1.is_ok(), "auto-port wrap must not bind privileged port 1");
+        let port_1024 = turmoil::net::UdpSocket::bind("0.0.0.0:1024").await;
+        assert!(
+            port_1024.is_err(),
+            "auto-port wrap must bind port 1024 (first unprivileged port)"
+        );
         tokio::time::sleep(Duration::from_secs(1)).await;
         Ok(())
     });
