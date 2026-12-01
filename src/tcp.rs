@@ -24,9 +24,12 @@
 //! └────────────────────────────────────────────────┘
 //! ```
 //!
-//! A Length field below 8 cannot cover the rest of the 16-byte header. TCP has
-//! no other message boundary, so the stream cannot be re-framed and the
-//! connection is closed.
+//! A Length field below 8 cannot cover the rest of the 16-byte header, and one
+//! announcing a message larger than 10 MiB would let a peer grow the receive
+//! buffer without limit. TCP has no other message boundary, so in both cases
+//! the stream cannot be re-framed and the connection is closed. To keep a peer
+//! from closing a shared connection, messages over 10 MiB are never sent
+//! either.
 //!
 //! ## Magic Cookies
 //!
@@ -174,8 +177,12 @@ impl<T: TcpStream> TcpConnectionPool<T> {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if connection or send fails.
+    /// Returns an I/O error if connection or send fails, or
+    /// [`io::ErrorKind::InvalidInput`] if `data` exceeds the TCP maximum
+    /// message size.
     pub async fn send(&self, target: SocketAddrV4, data: Bytes) -> io::Result<()> {
+        ensure_fits_tcp_message(data.len())?;
+
         // If there is already an established connection to this target (any
         // subscription_id, including dedicated subscription slots), reuse it.
         // This satisfies feat_req_someip_644: one TCP connection per client–server
@@ -467,7 +474,8 @@ enum TcpFrame {
     Message(BytesMut),
     /// The buffer holds only part of a message; read more bytes and retry.
     Incomplete,
-    /// The Length field is smaller than the header bytes it must cover.
+    /// The Length field is smaller than the header bytes it must cover, or
+    /// announces a message larger than [`MAX_TCP_MESSAGE_SIZE`].
     ///
     /// TCP carries no other message boundary, so the stream cannot be
     /// re-framed and the connection must be closed.
@@ -481,6 +489,40 @@ const LENGTH_FIELD_END: usize = 8;
 /// Smallest valid Length value: the remainder of the 16-byte header, no payload.
 const MIN_SOMEIP_LENGTH: u32 = (Header::SIZE - LENGTH_FIELD_END) as u32;
 
+/// Largest SOME/IP message (header and payload) a TCP connection will buffer.
+///
+/// Bounds each connection's receive buffer against a peer announcing a Length
+/// of up to `u32::MAX`. Same default as vsomeip's `DEFAULT_MAX_MESSAGE_SIZE`
+/// (CVE-2026-91141).
+const MAX_TCP_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
+
+/// Largest valid Length value: everything after the Length field of a
+/// [`MAX_TCP_MESSAGE_SIZE`] message.
+const MAX_SOMEIP_LENGTH: u32 = MAX_TCP_MESSAGE_SIZE - LENGTH_FIELD_END as u32;
+
+/// Refuse to send a message the receiving peer's framing would reject.
+///
+/// A receiver closes the connection on a Length announcing more than
+/// [`MAX_TCP_MESSAGE_SIZE`] (see [`next_tcp_frame`]), which would also drop
+/// every other message in flight on that shared connection.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] if `message_len` (header and
+/// payload) exceeds [`MAX_TCP_MESSAGE_SIZE`].
+pub fn ensure_fits_tcp_message(message_len: usize) -> io::Result<()> {
+    if u32::try_from(message_len).is_ok_and(|len| len <= MAX_TCP_MESSAGE_SIZE) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "SOME/IP message of {message_len} bytes exceeds the TCP maximum of {MAX_TCP_MESSAGE_SIZE} bytes"
+            ),
+        ))
+    }
+}
+
 /// Take the next complete SOME/IP message off the front of `buffer`.
 ///
 /// Magic Cookies are consumed and skipped (`feat_req_someip_586`). Bytes that
@@ -493,11 +535,11 @@ fn next_tcp_frame(buffer: &mut BytesMut) -> TcpFrame {
         let Some(length) = parse_someip_length(buffer) else {
             return TcpFrame::Incomplete;
         };
-        if length < MIN_SOMEIP_LENGTH {
+        if !(MIN_SOMEIP_LENGTH..=MAX_SOMEIP_LENGTH).contains(&length) {
             return TcpFrame::InvalidLength(length);
         }
-        // Saturate rather than overflow where usize is 32 bits: such a frame
-        // can never be buffered completely, so it stays Incomplete.
+        // `length` is at most MAX_SOMEIP_LENGTH here; saturating keeps the
+        // conversion panic-free on any usize width.
         let total_size = usize::try_from(length)
             .map_or(usize::MAX, |length| length.saturating_add(LENGTH_FIELD_END));
         if buffer.len() < total_size {
@@ -1360,13 +1402,29 @@ mod tests {
         assert_eq!(next_tcp_frame(&mut buffer), frame(&whole));
     }
 
+    /// Largest Length accepted: a whole message of 10 MiB (header and payload).
+    const LARGEST_ACCEPTED_LENGTH: u32 = 10 * 1024 * 1024 - 8;
+
     #[test_log::test]
-    fn maximum_length_waits_without_consuming() {
-        let header = header_with_length(u32::MAX);
+    fn largest_accepted_length_waits_without_consuming() {
+        let header = header_with_length(LARGEST_ACCEPTED_LENGTH);
         let mut buffer = BytesMut::from(header.as_slice());
 
         assert_eq!(next_tcp_frame(&mut buffer), TcpFrame::Incomplete);
         assert_eq!(buffer.as_ref(), header.as_slice());
+    }
+
+    #[test_log::test]
+    fn length_above_maximum_message_size_is_rejected() {
+        for length in [LARGEST_ACCEPTED_LENGTH + 1, u32::MAX] {
+            let mut buffer = BytesMut::from(header_with_length(length).as_slice());
+
+            assert_eq!(
+                next_tcp_frame(&mut buffer),
+                TcpFrame::InvalidLength(length),
+                "Length {length} announces more than the receive buffer may hold"
+            );
+        }
     }
 
     /// Messages flooded to the stalled peer: many more than the kernel socket

@@ -34,7 +34,8 @@
 //!
 //! - **UDP** (default): Lower latency, no connection overhead. Payload limited
 //!   to ~1400 bytes without SOME/IP-TP segmentation.
-//! - **TCP**: Reliable delivery, supports large payloads, connection reuse.
+//! - **TCP**: Reliable delivery, supports large payloads (up to 10 MiB per
+//!   message), connection reuse.
 //!   Higher latency due to connection setup.
 //!
 //! Service Discovery always uses UDP multicast.
@@ -324,6 +325,9 @@ pub enum Transport {
     ///
     /// Reliable, connection-oriented. Best for large payloads or when
     /// guaranteed delivery is required. Connections are pooled and reused.
+    /// A message (16-byte header and payload) is limited to 10 MiB in both
+    /// directions; larger requests fail, larger events are dropped and larger
+    /// replies are answered with `E_NOT_OK`.
     Tcp,
 }
 
