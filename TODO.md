@@ -81,6 +81,7 @@ Implementation approach:
 
 Items not yet scheduled:
 
+- Confirm first GitHub CI run after the Node 24 action bump (checkout/upload-artifact/setup-python@v7) is green and still publishes `coverage-report`, `requirement-coverage`, `mutants-diff` artifacts
 - Investigate: a dedicated UDP subscription socket reused by another service (`find_reusable_subscription_endpoint`) forwards every notification to the socket owner's `events_tx` without checking `service_id` — the reusing service's subscription may never receive its events
 - **Server-side static binding API** - Add `runtime.bind()` for server-side services without SD (parallel to client-side `OfferedService::new()`)
 - Multi-homed host testing infrastructure (Vagrant/Docker/netns options)
