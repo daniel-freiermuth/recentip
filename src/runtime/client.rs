@@ -754,11 +754,12 @@ pub fn handle_unsubscribe(
     eventgroup_id: u16,
     subscription_id: u64,
     state: &mut RuntimeState,
+    actions: &mut Vec<Action>,
 ) {
     let key = ServiceKey::new(service_id, instance_id, major_version);
 
     // First, gather info we need while holding an immutable borrow, then modify
-    let (removed_endpoint, remaining_on_endpoint, transport, owned_dedicated_socket) = {
+    let (removed, remaining_on_endpoint) = {
         let Some(subs) = state.subscriptions.get_mut(&key) else {
             tracing::warn!(
                 "Unsubscribe for unknown service sub_id {} on {:04x}:{:04x} v{} eventgroup {:04x}",
@@ -771,23 +772,17 @@ pub fn handle_unsubscribe(
             return;
         };
 
-        // Capture the local_endpoint of the subscription being removed (for endpoint reuse tracking)
+        // Take out the entry being removed (its endpoint drives endpoint reuse tracking,
+        // the StopSubscribe, and connection cleanup).
         // Note: A multi-eventgroup subscription has multiple entries (one per eventgroup),
         // all sharing the same subscription_id but with different eventgroup_ids.
-        // We need to find and remove only the entry for this specific eventgroup.
-        let removed = subs
-            .iter()
-            .find(|s| s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id)
-            .map(|s| (s.local_endpoint, s.transport, s.has_dedicated_socket));
-
-        let removed_endpoint = removed.map(|(endpoint, _, _)| endpoint);
-        let transport = removed.map(|(_, transport, _)| transport);
-        let owned_dedicated_socket = removed.is_some_and(|(_, _, dedicated)| dedicated);
-
-        // Remove only the entry for this specific eventgroup (not all entries with this subscription_id)
-        subs.retain(|s| {
-            !(s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id)
+        // Remove only the entry for this specific eventgroup.
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(subs).into_iter().partition(|s| {
+            s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id
         });
+        *subs = kept;
+
+        let endpoint_transport = removed.first().map(|s| (s.local_endpoint, s.transport));
 
         // Count remaining subscriptions for this eventgroup on the removed subscription's
         // endpoint. The server tracks one subscription per endpoint, so only these keep
@@ -796,18 +791,15 @@ pub fn handle_unsubscribe(
             .iter()
             .filter(|s| {
                 s.eventgroup_id == eventgroup_id
-                    && Some(s.local_endpoint) == removed_endpoint
-                    && Some(s.transport) == transport
+                    && Some((s.local_endpoint, s.transport)) == endpoint_transport
             })
             .count();
 
-        (
-            removed_endpoint,
-            remaining_on_endpoint,
-            transport,
-            owned_dedicated_socket,
-        )
+        (removed, remaining_on_endpoint)
     };
+    let removed_endpoint = removed.first().map(|s| s.local_endpoint);
+    let transport = removed.first().map(|s| s.transport);
+    let owned_dedicated_socket = removed.first().is_some_and(|s| s.has_dedicated_socket);
 
     // Check if this specific port is still used by any remaining subscription for this
     // service instance. The endpoint registry tracks (service_id, instance_id) without the
@@ -850,6 +842,9 @@ pub fn handle_unsubscribe(
             endpoint.port()
         );
     }
+
+    // Close its dedicated TCP connection once no subscription uses it.
+    state.close_unused_tcp_subscription_connections(&removed, actions);
 
     // Only send SD StopSubscribe if no remaining subscription for this eventgroup
     // uses the same endpoint

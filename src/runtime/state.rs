@@ -600,6 +600,9 @@ pub struct RuntimeState {
     /// The task removes the key from this set inside its `apply_state` closure (on
     /// success) or in the `Failed` branch (on error).
     pub(crate) pending_tcp_conn_keys: HashMap<ServiceKey, HashSet<u64>>,
+    /// Next TCP `conn_key` to hand out per service (see
+    /// [`RuntimeState::allocate_tcp_conn_key`]); keys are never reused.
+    pub(crate) next_tcp_conn_key: HashMap<ServiceKey, u64>,
 }
 
 impl RuntimeState {
@@ -646,6 +649,7 @@ impl RuntimeState {
             dedicated_subscription_sockets: HashMap::new(),
             server_udp_rpc_sockets: HashMap::new(),
             pending_tcp_conn_keys: HashMap::new(),
+            next_tcp_conn_key: HashMap::new(),
         }
     }
 
@@ -701,11 +705,19 @@ impl RuntimeState {
         id
     }
 
-    /// Allocate and reserve the smallest unused TCP `conn_key` for `service_key`.
+    /// Allocate and reserve a TCP `conn_key` for `service_key` that this service has
+    /// never used before.
     ///
-    /// Takes into account both already-committed keys (in `self.subscriptions`) and
-    /// in-flight keys (in `self.pending_tcp_conn_keys`) so that concurrent Subscribe
-    /// commands can never pick the same slot.
+    /// Keys are not reused: a dropped subscription's connection can stay open (another
+    /// service may share it, or it waits for responses to calls sent on it, see
+    /// [`RuntimeState::close_unused_tcp_subscription_connections`]), and the server
+    /// keeps sending the dropped subscription's events on it until it has processed
+    /// the queued StopSubscribe. TCP notifications are routed by `conn_key`, so a new
+    /// subscription inheriting that key would receive them.
+    ///
+    /// Also skips already-committed keys (in `self.subscriptions`) and in-flight keys
+    /// (in `self.pending_tcp_conn_keys`) so that concurrent Subscribe commands can
+    /// never pick the same slot.
     pub(crate) fn allocate_tcp_conn_key(&mut self, service_key: ServiceKey) -> u64 {
         let committed: HashSet<u64> = self
             .subscriptions
@@ -719,12 +731,86 @@ impl RuntimeState {
         // (server-path messages pass subscription_id = 0). Starting from 1 ensures
         // no subscription ever gets conn_key == 0, preventing accidental delivery of
         // server-path notifications to the first TCP subscription.
-        let mut slot = 1u64;
+        let next = self.next_tcp_conn_key.entry(service_key).or_insert(1);
+        let mut slot = *next;
         while committed.contains(&slot) || pending.contains(&slot) {
             slot += 1;
         }
+        *next = slot + 1;
         pending.insert(slot);
         slot
+    }
+
+    /// Remove the client subscriptions of `key` that match `remove`, and queue closing
+    /// their dedicated TCP connections that no other subscription uses.
+    pub(crate) fn remove_client_subscriptions(
+        &mut self,
+        key: ServiceKey,
+        remove: impl Fn(&ClientSubscription) -> bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let Some(subs) = self.subscriptions.get_mut(&key) else {
+            return;
+        };
+        let (removed, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(subs).into_iter().partition(|s| remove(s));
+        if kept.is_empty() {
+            self.subscriptions.remove(&key);
+        } else {
+            *subs = kept;
+        }
+        self.close_unused_tcp_subscription_connections(&removed, actions);
+    }
+
+    /// Queue closing the dedicated TCP connections of `removed` client subscriptions
+    /// that no other subscription uses any more.
+    ///
+    /// Call after removing them from `self.subscriptions`, on every path that removes
+    /// client subscriptions. Connection keys are never reused (see
+    /// [`RuntimeState::allocate_tcp_conn_key`]), so a connection left open here would
+    /// never be used or closed again. Key 0 (the shared RPC connection) stays open.
+    pub(crate) fn close_unused_tcp_subscription_connections(
+        &self,
+        removed: &[ClientSubscription],
+        actions: &mut Vec<Action>,
+    ) {
+        let mut checked = HashSet::new();
+        for sub in removed {
+            let connection = (sub.tcp_conn_key, sub.local_endpoint);
+            if sub.transport == Transport::Tcp
+                && sub.tcp_conn_key != 0
+                && checked.insert(connection)
+                && !self.tcp_subscription_connection_in_use(sub.tcp_conn_key, sub.local_endpoint)
+            {
+                actions.push(Action::CloseTcpSubscriptionConnection {
+                    conn_key: sub.tcp_conn_key,
+                    local_endpoint: sub.local_endpoint,
+                });
+            }
+        }
+    }
+
+    /// Whether a TCP subscription of any service still uses the pooled connection
+    /// identified by `conn_key` and our `local_endpoint` on it, or a Subscribe that
+    /// may be about to use it is still in flight.
+    ///
+    /// Services offered on one server TCP port share pooled connections (same target,
+    /// same `conn_key`), so a connection may only be closed once none of them uses it.
+    fn tcp_subscription_connection_in_use(
+        &self,
+        conn_key: u64,
+        local_endpoint: SocketAddrV4,
+    ) -> bool {
+        let committed = self.subscriptions.values().flatten().any(|s| {
+            s.transport == Transport::Tcp
+                && s.tcp_conn_key == conn_key
+                && s.local_endpoint == local_endpoint
+        });
+        let pending = self
+            .pending_tcp_conn_keys
+            .values()
+            .any(|keys| keys.contains(&conn_key));
+        committed || pending
     }
 
     /// Release a previously-allocated `conn_key` from the pending set.
@@ -1241,6 +1327,7 @@ mod tests {
             eventgroup_id,
             7,
             state,
+            &mut Vec::new(),
         );
     }
 

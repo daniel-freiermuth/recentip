@@ -42,7 +42,7 @@
 //! The [`TcpServer`] handles incoming connections for an offered service.
 //! It spawns reader tasks for each accepted connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -57,7 +57,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::net::{TcpListener, TcpStream};
 use crate::wire::{
-    Header, is_magic_cookie, magic_cookie_client, magic_cookie_server, parse_someip_length,
+    Header, MessageType, is_magic_cookie, magic_cookie_client, magic_cookie_server,
+    parse_someip_length,
 };
 
 /// Message received from a client-side TCP connection (responses to our requests)
@@ -421,6 +422,58 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             }
         }
     }
+
+    /// Close the subscription connection with key `subscription_id` on which our
+    /// local address is `local_addr`.
+    ///
+    /// Used once no subscription uses a dedicated connection any more, so the
+    /// connection does not linger with the server still sending on it. The
+    /// connection leaves the pool at once, so neither a new subscription nor an
+    /// RPC call can pick it up again, but it is only shut down once the requests
+    /// already sent on it have been answered (`send` may have routed calls over it).
+    pub fn close_subscription_connection(&self, subscription_id: u64, local_addr: SocketAddrV4) {
+        let keys_to_close: Vec<_> = self
+            .connections
+            .iter()
+            .filter(|entry| {
+                entry.key().1 == subscription_id
+                    && entry
+                        .value()
+                        .get()
+                        .is_some_and(|state| state.local_addr == local_addr)
+            })
+            .map(|entry| *entry.key())
+            .collect();
+
+        for key in keys_to_close {
+            // Dropping the pool's entry drops its sender; the connection task then
+            // writes what is still queued and closes once no response is pending.
+            if self.connections.remove(&key).is_some() {
+                tracing::debug!(
+                    "Closing TCP subscription connection {:?} (local addr: {})",
+                    key,
+                    local_addr
+                );
+            }
+        }
+    }
+}
+
+/// `(client ID, session ID)` of an outgoing SOME/IP message the peer answers
+/// with a response or error, i.e. a Request.
+fn awaited_response_id(message: &[u8]) -> Option<(u16, u16)> {
+    let header = Header::parse(&mut &message[..])?;
+    (header.message_type == MessageType::Request).then_some((header.client_id, header.session_id))
+}
+
+/// `(client ID, session ID)` of the request an incoming response or error answers.
+fn answered_request_id(message: &[u8]) -> Option<(u16, u16)> {
+    let header = Header::parse(&mut &message[..])?;
+    matches!(
+        header.message_type,
+        MessageType::Response | MessageType::Error
+    )
+    .then_some((header.client_id, header.session_id))
 }
 
 /// Handle a client-side TCP connection - both reading and writing
@@ -513,6 +566,11 @@ fn next_tcp_frame(buffer: &mut BytesMut) -> TcpFrame {
 
 /// - Magic Cookies in received data are skipped (`feat_req_someip_586`)
 ///
+/// When the send channel closes (the pool dropped the connection, or the runtime
+/// shuts down), the connection stays open until every request written on it has
+/// been answered, so an in-flight call does not lose its response. It closes at
+/// once if none is pending or the runtime is gone.
+///
 /// On exit, sends a cleanup request to the event loop (via `cleanup_tx`) with the
 /// `connection_id`. The event loop verifies ownership before removing the entry,
 /// preventing a race where closing an old connection removes a newer one.
@@ -528,8 +586,19 @@ async fn handle_client_tcp_connection<T: TcpStream>(
 ) {
     let mut read_buffer = BytesMut::new();
     let mut read_buf = [0u8; 8192];
+    // Requests written on this connection that still await their response.
+    let mut awaiting_response: HashSet<(u16, u16)> = HashSet::new();
+    // No more data will be sent on this connection.
+    let mut send_closed = false;
 
     'connection: loop {
+        if send_closed && awaiting_response.is_empty() {
+            tracing::debug!(
+                "Closing TCP connection to {} (no response pending)",
+                peer_addr
+            );
+            break;
+        }
         tokio::select! {
             // Read from the stream
             result = stream.read(&mut read_buf) => {
@@ -548,6 +617,9 @@ async fn handle_client_tcp_connection<T: TcpStream>(
                         loop {
                             match next_tcp_frame(&mut read_buffer) {
                                 TcpFrame::Message(message_data) => {
+                                    if let Some(id) = answered_request_id(&message_data) {
+                                        awaiting_response.remove(&id);
+                                    }
                                     let msg = ClientTcpMessage {
                                         data: message_data.freeze(),
                                         from: peer_addr,
@@ -577,12 +649,19 @@ async fn handle_client_tcp_connection<T: TcpStream>(
             }
 
             // Write to the stream
-            data = outgoing.recv() => {
+            data = outgoing.recv(), if !send_closed => {
                 let Some(data) = data else {
-                    // Channel closed - runtime is shutting down
-                    tracing::debug!("Send channel closed, closing TCP connection to {}", peer_addr);
-                    break;
+                    tracing::debug!(
+                        "Send channel closed for TCP connection to {} ({} response(s) pending)",
+                        peer_addr,
+                        awaiting_response.len()
+                    );
+                    send_closed = true;
+                    continue;
                 };
+                if let Some(id) = awaited_response_id(&data) {
+                    awaiting_response.insert(id);
+                }
                 // Prepend Magic Cookie if enabled (feat_req_someip_591)
                 if magic_cookies {
                     let cookie = magic_cookie_client();
@@ -595,6 +674,12 @@ async fn handle_client_tcp_connection<T: TcpStream>(
                     tracing::error!("TCP write error to {}: {}", peer_addr, e);
                     break;
                 }
+            }
+
+            // The runtime is gone: nobody waits for the pending responses any more.
+            () = msg_tx.closed(), if send_closed => {
+                tracing::debug!("SomeIp closed, stopping TCP client connection to {}", peer_addr);
+                break;
             }
         }
     }

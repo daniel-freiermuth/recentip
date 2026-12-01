@@ -759,6 +759,12 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
                 }
             }
         }
+        Action::CloseTcpSubscriptionConnection {
+            conn_key,
+            local_endpoint,
+        } => {
+            tcp_pool.close_subscription_connection(conn_key, local_endpoint);
+        }
         Action::EmitSdEvent { event } => {
             // Send event to all SD monitors.
             // Closed receiver => evict the monitor; full channel => drop this event only.
@@ -1193,7 +1199,7 @@ fn process_sd_entries(
             }
             SdEntryType::SubscribeEventgroupAck => {
                 if entry.is_stop() {
-                    handle_subscribe_nack(entry, state);
+                    handle_subscribe_nack(entry, state, actions);
                 } else {
                     handle_subscribe_ack(entry, state);
                 }
@@ -1457,6 +1463,7 @@ fn handle_teardown(cmd: TeardownCommand, state: &mut RuntimeState) -> Vec<Action
                 eventgroup_id,
                 subscription_id,
                 state,
+                &mut actions,
             );
         }
     }
@@ -1563,7 +1570,7 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
     for key in expired_discovered {
         if state.discovered.remove(&key).is_some() {
             // Also clear any cached subscriptions to this service since it's no longer available
-            state.subscriptions.remove(&key);
+            state.remove_client_subscriptions(key, |_| true, &mut actions);
 
             // Emit SD event to monitors
             actions.push(Action::EmitSdEvent {
