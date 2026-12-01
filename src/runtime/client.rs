@@ -1072,15 +1072,6 @@ pub fn handle_incoming_notification(
             deliver_event(&sub.events_tx, &event, from);
         }
     }
-
-    // Also check static listeners - iterate through all eventgroups
-    // The event doesn't contain eventgroup info in the header, so we route to
-    // all listeners for this service/instance combination
-    for (key, events_tx) in &state.static_listeners {
-        if key.service_id == header.service_id {
-            deliver_event(events_tx, &event, from);
-        }
-    }
 }
 
 /// Hand an event to an application channel; a full channel drops only this event.
