@@ -1035,15 +1035,6 @@ pub fn handle_incoming_notification(
             let _ = sub.events_tx.try_send(event.clone());
         }
     }
-
-    // Also check static listeners - iterate through all eventgroups
-    // The event doesn't contain eventgroup info in the header, so we route to
-    // all listeners for this service/instance combination
-    for (key, events_tx) in &state.static_listeners {
-        if key.service_id == header.service_id {
-            let _ = events_tx.try_send(event.clone());
-        }
-    }
 }
 
 // ============================================================================
