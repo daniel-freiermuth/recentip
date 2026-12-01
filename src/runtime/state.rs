@@ -489,10 +489,8 @@ pub struct MultiEventgroupSubscription {
 /// Pending server response (server-side) - holds context to send response back
 #[derive(Debug, Clone)]
 pub struct PendingServerResponse {
-    pub(crate) service_id: u16,
-    pub(crate) method_id: u16,
-    pub(crate) client_id: u16,
-    pub(crate) session_id: u16,
+    /// Header identifiers of the request, echoed in the response (`feat_req_someip_655`)
+    pub(crate) request_ids: crate::wire::MessageIds,
     pub(crate) interface_version: u8,
     pub(crate) client_addr: SocketAddrV4,
     /// Whether this method uses EXCEPTION (0x81) for errors instead of RESPONSE (0x80)

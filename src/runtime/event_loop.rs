@@ -326,20 +326,14 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
                         while let Some((context, result)) = pending_responses.next().await {
                             let response_data = match result {
                                 Ok(payload) => build_response(
-                                    context.service_id,
-                                    context.method_id,
-                                    context.client_id,
-                                    context.session_id,
+                                    context.request_ids,
                                     context.interface_version,
                                     ReturnCode::Ok,
                                     &payload,
                                     false,
                                 ),
                                 Err(_) => build_response(
-                                    context.service_id,
-                                    context.method_id,
-                                    context.client_id,
-                                    context.session_id,
+                                    context.request_ids,
                                     context.interface_version,
                                     ReturnCode::NotOk,
                                     &[],
@@ -462,10 +456,7 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
             Some((context, result)) = pending_responses.next() => {
                 let response_data = match result {
                     Ok(payload) => build_response(
-                        context.service_id,
-                        context.method_id,
-                        context.client_id,
-                        context.session_id,
+                        context.request_ids,
                         context.interface_version,
                         ReturnCode::Ok,
                         &payload,
@@ -479,10 +470,7 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
                             _ => ReturnCode::NotOk,
                         };
                         build_response(
-                            context.service_id,
-                            context.method_id,
-                            context.client_id,
-                            context.session_id,
+                            context.request_ids,
                             context.interface_version,
                             return_code,
                             &[],
