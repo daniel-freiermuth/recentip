@@ -1679,7 +1679,8 @@ mod tests {
 
     /// Ack entry referencing `num_1` options at `idx_1` (run 1) and `num_2` at `idx_2` (run 2).
     fn ack_entry(eventgroup_id: u16, idx_1: u8, num_1: u8, idx_2: u8, num_2: u8) -> SdEntry {
-        let mut entry = SdEntry::subscribe_eventgroup_ack(0x1234, 0x0001, 1, eventgroup_id, 3, 0);
+        let subscribe = SdEntry::subscribe_eventgroup(0x1234, 0x0001, 1, eventgroup_id, 3, 0);
+        let mut entry = SdEntry::subscribe_eventgroup_ack(&subscribe, subscribe.ttl);
         entry.index_1st_option = idx_1;
         entry.num_options_1 = num_1;
         entry.index_2nd_option = idx_2;

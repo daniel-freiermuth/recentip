@@ -476,13 +476,7 @@ pub fn handle_subscribe_request(
         );
 
         let mut nack = SdMessage::new(state.sd_flags(true));
-        nack.add_entry(SdEntry::subscribe_eventgroup_nack(
-            entry.service_id,
-            entry.instance_id,
-            entry.major_version,
-            entry.eventgroup_id,
-            entry.counter,
-        ));
+        nack.add_entry(SdEntry::subscribe_eventgroup_nack(entry));
 
         state.queue_unicast_sd(nack, from);
         return;
@@ -500,13 +494,7 @@ pub fn handle_subscribe_request(
         );
 
         let mut nack = SdMessage::new(state.sd_flags(true));
-        nack.add_entry(SdEntry::subscribe_eventgroup_nack(
-            entry.service_id,
-            entry.instance_id,
-            entry.major_version,
-            entry.eventgroup_id,
-            entry.counter,
-        ));
+        nack.add_entry(SdEntry::subscribe_eventgroup_nack(entry));
 
         state.queue_unicast_sd(nack, from);
         return;
@@ -541,13 +529,7 @@ pub fn handle_subscribe_request(
             );
 
             let mut nack = SdMessage::new(state.sd_flags(true));
-            nack.add_entry(SdEntry::subscribe_eventgroup_nack(
-                entry.service_id,
-                entry.instance_id,
-                entry.major_version,
-                entry.eventgroup_id,
-                entry.counter,
-            ));
+            nack.add_entry(SdEntry::subscribe_eventgroup_nack(entry));
 
             state.queue_unicast_sd(nack, from);
             return;
@@ -623,12 +605,7 @@ pub fn handle_subscribe_request(
         let mut ack = SdMessage::new(state.sd_flags(true));
         // Per feat_req_someipsd_614: TTL shall be the same as in the SubscribeEventgroup
         ack.add_entry(SdEntry::subscribe_eventgroup_ack(
-            entry.service_id,
-            entry.instance_id,
-            entry.major_version,
-            entry.eventgroup_id,
-            entry.ttl, // Echo client's TTL per spec
-            entry.counter,
+            entry, entry.ttl, // Echo client's TTL per spec
         ));
 
         // Queue ACK for time-based clustering
@@ -644,13 +621,7 @@ pub fn handle_subscribe_request(
         );
 
         let mut nack = SdMessage::new(state.sd_flags(true));
-        nack.add_entry(SdEntry::subscribe_eventgroup_nack(
-            entry.service_id,
-            entry.instance_id,
-            entry.major_version,
-            entry.eventgroup_id,
-            entry.counter,
-        ));
+        nack.add_entry(SdEntry::subscribe_eventgroup_nack(entry));
 
         state.queue_unicast_sd(nack, from);
     }

@@ -1104,7 +1104,8 @@ mod tests {
 
         for target in [client_a, client_b] {
             let mut ack = SdMessage::new(state.sd_flags(true));
-            ack.add_entry(SdEntry::subscribe_eventgroup_ack(0x1234, 1, 1, 1, 3, 0));
+            let subscribe = SdEntry::subscribe_eventgroup(0x1234, 1, 1, 1, 3, 0);
+            ack.add_entry(SdEntry::subscribe_eventgroup_ack(&subscribe, subscribe.ttl));
             state.queue_unicast_sd(ack, target);
         }
 
@@ -1184,14 +1185,15 @@ mod tests {
     }
 
     fn ack(eventgroup_id: u16) -> crate::wire::SdEntry {
-        crate::wire::SdEntry::subscribe_eventgroup_ack(
+        let subscribe = crate::wire::SdEntry::subscribe_eventgroup(
             SUB_KEY.service_id,
             SUB_KEY.instance_id,
             SUB_KEY.major_version,
             eventgroup_id,
             3,
             0,
-        )
+        );
+        crate::wire::SdEntry::subscribe_eventgroup_ack(&subscribe, subscribe.ttl)
     }
 
     fn record(state: &mut RuntimeState, eventgroup_ids: &[u16]) -> oneshot::Receiver<Result<u64>> {
