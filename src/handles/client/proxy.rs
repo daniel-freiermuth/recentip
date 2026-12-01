@@ -231,7 +231,7 @@ impl OfferedService {
             .send_command(Command::Call {
                 service_id: self.service_id,
                 interface_version: self.major_version,
-                method_id: method.value(),
+                method_id: method,
                 payload: payload_bytes,
                 response: response_tx,
                 target_endpoint: sel.remote_endpoint,
@@ -259,7 +259,7 @@ impl OfferedService {
             .send_command(Command::FireAndForget {
                 service_id: self.service_id,
                 interface_version: self.major_version,
-                method_id: method.value(),
+                method_id: method,
                 payload: payload_bytes,
                 target_endpoint: sel.remote_endpoint,
                 target_transport: sel.transport,
