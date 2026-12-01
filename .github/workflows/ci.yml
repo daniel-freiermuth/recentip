@@ -1,7 +1,7 @@
 # GitHub Actions CI — mirrors the pipeline in .gitlab-ci.yml
 #
 # Triggers: push to main, pull requests
-# Jobs: fmt, clippy, test (nextest + llvm-cov), doc-test, requirement-coverage, qnx-check, build-release
+# Jobs: fmt, clippy, no-default-features, test (nextest + llvm-cov), doc-test, requirement-coverage, qnx-check, build-release
 
 name: CI
 
@@ -36,6 +36,22 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-features
+
+  # Production configuration: `turmoil` is opt-in, so default builds must not
+  # depend on it.
+  no-default-features:
+    name: No Default Features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --no-default-features
+      - run: cargo build --no-default-features
 
   test:
     name: Test
@@ -117,8 +133,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Check (default features)
-        run: cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${{ matrix.target }} --locked
+      - name: Check (all features)
+        run: cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${{ matrix.target }} --all-features --locked
       - name: Check (no default features)
         run: cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${{ matrix.target }} --no-default-features --locked
 

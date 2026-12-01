@@ -57,6 +57,18 @@ clippy:
 # TEST STAGE
 # =============================================================================
 
+# Production configuration: `turmoil` is opt-in, so default builds must not
+# depend on it. Required job (no allow_failure).
+no-default-features:
+  extends: .rust-base
+  stage: test
+  script:
+    - cargo clippy --no-default-features
+    - cargo build --no-default-features
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 test:
   extends: .rust-base
   stage: test
@@ -94,7 +106,7 @@ doc-build:
   script:
     - python3 tools/extract_requirements.py
     - python3 scripts/extract_coverage.py
-    - cargo doc --no-deps
+    - cargo doc --no-deps --features turmoil
   artifacts:
     paths:
       - target/doc/
@@ -119,7 +131,7 @@ qnx-check:
   before_script:
     - rustup toolchain install ${QNX_TOOLCHAIN} --profile minimal --component rust-src
   script:
-    - cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${QNX_TARGET} --locked
+    - cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${QNX_TARGET} --all-features --locked
     - cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${QNX_TARGET} --no-default-features --locked
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
