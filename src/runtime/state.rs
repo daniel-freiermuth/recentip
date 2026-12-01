@@ -55,7 +55,7 @@ use super::sd::Action;
 use crate::config::{MethodConfig, RuntimeConfig, Transport};
 use crate::error::Result;
 use crate::runtime::event_loop::cluster_sd_actions;
-use crate::tcp::TcpSendMessage;
+use crate::tcp::{FIRST_SUBSCRIPTION_CONN_KEY, TcpSendMessage};
 use crate::wire::SdMessage;
 use crate::{InstanceId, OfferedEndpoints, PortSpec, ServiceId};
 
@@ -1067,13 +1067,14 @@ impl RuntimeState {
     }
 }
 
-/// Smallest TCP `conn_key` slot from 1 up that is not in `claimed`.
+/// Smallest TCP `conn_key` slot from [`FIRST_SUBSCRIPTION_CONN_KEY`] up that is
+/// not in `claimed`.
 ///
-/// `n` claimed slots leave at least one of `1..=n + 1` free, so the search is
-/// bounded by the size of `claimed`.
+/// `n` claimed slots leave at least one of the first `n + 1` slots free, so the
+/// search is bounded by the size of `claimed`.
 fn smallest_free_tcp_slot(claimed: &HashSet<u64>) -> u64 {
-    let last = claimed.len() as u64 + 1;
-    (1..last)
+    let last = FIRST_SUBSCRIPTION_CONN_KEY + claimed.len() as u64;
+    (FIRST_SUBSCRIPTION_CONN_KEY..last)
         .find(|slot| !claimed.contains(slot))
         .unwrap_or(last)
 }
@@ -1947,8 +1948,8 @@ mod tests {
         assert_eq!(drain(&mut rx_b), 1, "subscription B receives exactly once");
     }
 
-    /// TCP and UDP subscriptions of the same service may both carry connection
-    /// key 0 (UDP: shared client endpoint; TCP: reused RPC connection). A
+    /// UDP subscriptions on the shared client endpoint carry connection key 0.
+    /// Connection keys are only meaningful within one transport, so a
     /// notification must only reach subscriptions of the transport it arrived on.
     #[test_log::test]
     fn notification_routing_with_shared_conn_key_respects_transport() {
