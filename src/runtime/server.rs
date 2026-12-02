@@ -58,7 +58,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::command::ServiceRequest;
+use super::command::{ServerReply, ServiceRequest};
 use super::sd::{Action, build_stop_offer_message};
 use super::state::{
     OfferedService, PendingServerResponse, RpcMessage, RpcSendMessage, RpcTransportSender,
@@ -67,7 +67,7 @@ use super::state::{
 use crate::config::RuntimeConfig;
 use crate::error::{Error, Result};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
-use crate::tcp::{ServerTcpMessage, TcpServer};
+use crate::tcp::{ServerTcpMessage, TcpServer, ensure_fits_tcp_message};
 use crate::wire::{Header, MessageType};
 use crate::{InstanceId, ReturnCode, ServiceId};
 
@@ -784,6 +784,46 @@ pub fn build_response(
         message_type,
         return_code,
         payload,
+    )
+}
+
+/// Build the wire response for an application reply to a tracked request.
+///
+/// Single source of truth for mapping [`ServerReply`] to a return code, used
+/// by both the normal event-loop path and the shutdown drain.
+///
+/// A reply too large for TCP would make the client close the connection
+/// (`next_tcp_frame`); it is answered with `E_NOT_OK` instead so the call
+/// still completes.
+pub fn build_server_reply(context: &PendingServerResponse, reply: &ServerReply) -> Bytes {
+    let (return_code, payload, uses_exception): (ReturnCode, &[u8], bool) = match reply {
+        ServerReply::Ok(payload)
+            if matches!(context.rpc_transport, RpcTransportSender::Tcp(_))
+                && ensure_fits_tcp_message(Header::SIZE.saturating_add(payload.len()))
+                    .inspect_err(|e| {
+                        tracing::error!(
+                            "Replacing response to {} with E_NOT_OK: {}",
+                            context.client_addr,
+                            e
+                        );
+                    })
+                    .is_err() =>
+        {
+            (ReturnCode::NotOk, &[], context.uses_exception)
+        }
+        // uses_exception doesn't matter for OK responses
+        ServerReply::Ok(payload) => (ReturnCode::Ok, payload, false),
+        ServerReply::Refused(error) => (error.return_code(), &[], context.uses_exception),
+    };
+    build_response(
+        context.service_id,
+        context.method_id,
+        context.client_id,
+        context.session_id,
+        context.interface_version,
+        return_code,
+        payload,
+        uses_exception,
     )
 }
 

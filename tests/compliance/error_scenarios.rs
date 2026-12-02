@@ -413,6 +413,85 @@ fn service_specific_error_code_reaches_client() {
     sim.run().unwrap();
 }
 
+/// feat_req_someip_683: A service-specific return code survives runtime shutdown
+///
+/// `SomeIp::shutdown` drains pending server responses before exiting. A
+/// handler that refuses the call only after shutdown was triggered must still
+/// put its own return code on the wire, not a generic E_NOT_OK.
+#[test_log::test]
+fn service_specific_error_code_survives_shutdown_drain() {
+    covers!(feat_req_someip_683);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let mut offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        let Some(ServiceEvent::Call { responder, .. }) =
+            tokio::time::timeout(Duration::from_secs(10), offering.next())
+                .await
+                .ok()
+                .flatten()
+        else {
+            panic!("Server did not receive the method call");
+        };
+
+        // Refuse the call only after shutdown has started draining.
+        let refusal = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            responder
+                .reply_error(ApplicationError::service_specific(0x21).unwrap())
+                .unwrap();
+        });
+
+        runtime.shutdown().await;
+        refusal.await.unwrap();
+        drop(offering);
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let proxy = tokio::time::timeout(Duration::from_secs(5), runtime.find(TEST_SERVICE_ID))
+            .await
+            .expect("Discovery timeout")
+            .expect("Service available");
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.call(MethodId::new(0x0001).unwrap(), b"data"),
+        )
+        .await
+        .expect("Timeout")
+        .expect("Error responses are delivered as Response");
+
+        assert_eq!(
+            response.return_code,
+            ReturnCode::ServiceSpecific(ServiceErrorCode::new(0x21).unwrap()),
+            "Return code refused during shutdown drain must be preserved"
+        );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 // ============================================================================
 // Wire Format Tests
 // ============================================================================
