@@ -1570,3 +1570,148 @@ fn tcp_concurrent_subscriptions_same_eventgroup_both_receive_events() {
         "Second subscriber to the same eventgroup should receive events, got {sub2_count}"
     );
 }
+
+/// The TCP endpoint option of the initial Subscribe, of every offer-triggered
+/// renewal, and of the StopSubscribe must be the TCP connection's local
+/// address, even when `sd_unicast` is not the source address the OS picks for
+/// the connection (multi-homed hosts).
+///
+/// The server keys TCP subscribers by that exact address. A renewal naming
+/// `sd_unicast:port` registers a second subscriber without a TCP connection,
+/// the real subscriber is never renewed and expires after `subscribe_ttl`,
+/// and events stop while the client's Subscription stays open.
+///
+/// [feat_req_someipsd_431] Offer-triggered renewal keeps the subscription alive.
+/// [feat_req_someipsd_1177] StopSubscribe references the same options as the Subscribe.
+#[test_log::test]
+fn tcp_renewal_and_stop_subscribe_use_connection_endpoint_when_sd_unicast_differs() {
+    covers!(feat_req_someipsd_431, feat_req_someipsd_1177);
+
+    // Not the client host's turmoil address: the TCP connection's source differs.
+    const CLIENT_SD_UNICAST: &str = "10.9.9.9";
+    const SUBSCRIBE_TTL_SECS: u32 = 3;
+    const RECEIVE_WINDOW: Duration = Duration::from_secs(10);
+
+    let subscribe_addrs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let unsubscribe_addrs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let last_event_after = Arc::new(std::sync::Mutex::new(None::<Duration>));
+    let server_subscribe_addrs = Arc::clone(&subscribe_addrs);
+    let server_unsubscribe_addrs = Arc::clone(&unsubscribe_addrs);
+    let client_last_event_after = Arc::clone(&last_event_after);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", move || {
+        let subscribe_addrs = Arc::clone(&server_subscribe_addrs);
+        let unsubscribe_addrs = Arc::clone(&server_unsubscribe_addrs);
+        async move {
+            let runtime = crate::helpers::start_turmoil_runtime("server").await;
+            let mut offering = runtime
+                .offer(TCP_PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TCP_PUB_SUB_SERVICE_VERSION.0, TCP_PUB_SUB_SERVICE_VERSION.1)
+                .tcp()
+                .start()
+                .await
+                .unwrap();
+            let event_handle = offering
+                .event(EventId::new(0x8001).unwrap())
+                .eventgroup(EventgroupId::new(0x0001).unwrap())
+                .create()
+                .await
+                .unwrap();
+
+            let mut notify_tick = tokio::time::interval(Duration::from_millis(200));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while tokio::time::Instant::now() < deadline {
+                tokio::select! {
+                    _ = notify_tick.tick() => {
+                        event_handle.notify(b"tick").await.unwrap();
+                    }
+                    event = offering.next() => match event {
+                        Some(recentip::handle::ServiceEvent::Subscribe { client, .. }) => {
+                            subscribe_addrs.lock().unwrap().push(client.address);
+                        }
+                        Some(recentip::handle::ServiceEvent::Unsubscribe { client, .. }) => {
+                            unsubscribe_addrs.lock().unwrap().push(client.address);
+                            break;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                }
+            }
+            Ok(())
+        }
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let runtime = recentip::configure()
+            .sd_multicast_group(DEFAULT_SD_MULTICAST)
+            .sd_unicast(CLIENT_SD_UNICAST.parse().unwrap())
+            .preferred_transport(Transport::Tcp)
+            .subscribe_ttl(SUBSCRIBE_TTL_SECS)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy =
+            tokio::time::timeout(Duration::from_secs(5), runtime.find(TCP_PUB_SUB_SERVICE_ID))
+                .await
+                .expect("Discovery timeout")
+                .expect("Service available");
+        let mut subscription = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.subscribe(EventgroupId::new(0x0001).unwrap()),
+        )
+        .await
+        .expect("Subscribe timeout")
+        .expect("Subscribe success");
+
+        let subscribed_at = tokio::time::Instant::now();
+        let window_end = subscribed_at + RECEIVE_WINDOW;
+        while let Ok(Some(_event)) = tokio::time::timeout_at(window_end, subscription.next()).await
+        {
+            *client_last_event_after.lock().unwrap() = Some(subscribed_at.elapsed());
+        }
+
+        // Dropping the subscription sends the StopSubscribe.
+        drop(subscription);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let subscribe_addrs = subscribe_addrs.lock().unwrap().clone();
+    let unsubscribe_addrs = unsubscribe_addrs.lock().unwrap().clone();
+    let last_event_after = *last_event_after.lock().unwrap();
+
+    let first = *subscribe_addrs
+        .first()
+        .expect("server should see the client's Subscribe");
+    assert_ne!(
+        first.ip().to_string(),
+        CLIENT_SD_UNICAST,
+        "precondition: the TCP connection's source must differ from sd_unicast"
+    );
+    assert_eq!(
+        subscribe_addrs,
+        vec![first],
+        "renewals must refresh the connection's subscriber, not register another one"
+    );
+    assert_eq!(
+        unsubscribe_addrs,
+        vec![first],
+        "StopSubscribe must reference the endpoint of the Subscribe"
+    );
+    let last_event_after = last_event_after.expect("client should receive events");
+    assert!(
+        last_event_after >= RECEIVE_WINDOW - Duration::from_secs(1),
+        "events must keep arriving past subscribe_ttl ({SUBSCRIBE_TTL_SECS}s); \
+         last event {last_event_after:?} after subscribing"
+    );
+}

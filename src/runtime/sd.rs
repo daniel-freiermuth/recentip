@@ -261,11 +261,6 @@ pub fn handle_offer(
         return;
     }
 
-    // Determine the actual local IP address to put in the endpoint option.
-    // Per feat_req_someipsd_814, we must provide a valid routable IP.
-    // config.advertised_ip() always returns a valid address (UnicastAddress invariant).
-    let endpoint_ip = state.config.unicast_ip();
-
     let sd_flags = state.sd_flags(true); // We should have a better signature
 
     let mut sd_messages_to_be_queued = Vec::new();
@@ -300,8 +295,11 @@ pub fn handle_offer(
             continue;
         }
 
-        // Use this subscription's local endpoint for renewal
-        let endpoint_for_subscribe = SocketAddrV4::new(endpoint_ip, sub.local_endpoint.port());
+        // Renew with the exact endpoint the initial Subscribe advertised. For TCP
+        // this is the connection's local address, which can differ from
+        // `sd_unicast` when the OS picks the source IP; the server keys the
+        // subscriber (and its TCP connection) by that address.
+        let endpoint_for_subscribe = sub.local_endpoint;
         tracing::debug!(
             "Queueing offer-triggered subscription renewal for {:04x}:{:04x} v{} eventgroups {:?} via {:?} (port {}) for time-based clustering",
             entry.service_id,

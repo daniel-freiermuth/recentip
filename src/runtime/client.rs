@@ -890,15 +890,10 @@ pub fn handle_unsubscribe(
         eventgroup_id
     );
 
-    // Determine the actual local IP address to put in the endpoint option
-    // Per feat_req_someipsd_814, we must provide a valid routable IP.
-    // config.advertised_ip() always returns a valid address (UnicastAddress invariant).
-    let endpoint_ip = get_endpoint_ip(state);
-
-    // Use the same endpoint that was used for the subscription
     // Per feat_req_someipsd_1177: StopSubscribeEventgroup shall reference the same
-    // options the SubscribeEventgroup Entry referenced
-    let endpoint_for_unsubscribe = SocketAddrV4::new(endpoint_ip, subscription_endpoint.port());
+    // options the SubscribeEventgroup Entry referenced. For TCP the endpoint is the
+    // connection's local address, which can differ from `sd_unicast`.
+    let endpoint_for_unsubscribe = subscription_endpoint;
 
     let Some(transport) = transport else {
         tracing::error!(
