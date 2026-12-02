@@ -61,7 +61,8 @@ use super::sd::{
     Action, build_find_message, build_subscribe_message_multi, build_unsubscribe_message,
 };
 use super::state::{
-    CallKey, DedicatedSubscriptionSocket, FindRequest, PendingCall, RuntimeState, ServiceKey,
+    CallKey, DedicatedSocketLease, DedicatedSubscriptionSocket, FindRequest, PendingCall,
+    RuntimeState, ServiceKey,
 };
 use crate::config::{DEFAULT_FIND_REPETITIONS, PortSpec, Transport};
 use crate::net::UdpSocket;
@@ -102,26 +103,29 @@ impl DroppedEventTracker {
 // PER-SUBSCRIPTION UDP SOCKET
 // ============================================================================
 
-/// Wait until a dedicated subscription socket left on `port` by a dropped subscription
+/// Wait until a dedicated subscription socket left on `port` by an ended subscription
 /// is closed, so that `port` can be bound again.
 ///
-/// The dropped `Subscription` closes its event channel before the runtime handles its
-/// `Unsubscribe`, but the socket task only releases the socket once it gets polled.
-/// A task whose channel is still open serves a live subscription; it is left alone
-/// (the following bind then reports `AddrInUse`, as the port really is in use).
+/// A subscription has ended once its event receiver was dropped (`Subscription` dropped,
+/// or `subscribe()` cancelled before it returned one), or once the runtime removed every
+/// `ClientSubscription` it served (unsubscribe, `StopOffer`, peer reboot, TTL expiry).
+/// The socket task ends by itself in both cases, but only releases the socket once it
+/// gets polled. A task serving a live subscription is left alone (the following bind
+/// then reports `AddrInUse`, as the port really is in use).
 async fn await_released_subscription_socket(state: &mut RuntimeState, port: u16) {
     let Some(previous) = state.dedicated_subscription_sockets.remove(&port) else {
         return;
     };
-    let receiver_dropped = previous
-        .events_tx
-        .upgrade()
-        .is_none_or(|events_tx| events_tx.is_closed());
-    if !receiver_dropped {
+    let subscription_ended = previous.lease.upgrade().is_none()
+        || previous
+            .events_tx
+            .upgrade()
+            .is_none_or(|events_tx| events_tx.is_closed());
+    if !subscription_ended {
         state.dedicated_subscription_sockets.insert(port, previous);
         return;
     }
-    // The task selects on `events_tx.closed()`, so it exits on its next poll.
+    // The task selects on both conditions, so it exits on its next poll.
     if let Err(e) = previous.task.await {
         tracing::warn!(
             "UDP subscription socket task on port {} failed: {}",
@@ -136,21 +140,24 @@ async fn await_released_subscription_socket(state: &mut RuntimeState, port: u16)
 /// Creates a dedicated UDP socket for a subscription, binds it to an ephemeral port,
 /// and spawns a task to receive events and route them directly to the subscription's
 /// `events_tx` channel.
-/// The task (and with it the socket) ends as soon as the `Subscription` holding the
-/// receiving side of `events_tx` is dropped, without waiting for another datagram.
+/// The task (and with it the socket) ends without waiting for another datagram as soon
+/// as either the receiving side of `events_tx` is dropped, or the returned lease and all
+/// its clones are dropped (the runtime removed the subscription). In the latter case the
+/// task drops its sender, so `Subscription::next()` returns `None`.
 /// The task is tracked in `RuntimeState::dedicated_subscription_sockets`; a fixed port
-/// still held by the task of a dropped subscription is awaited before binding it again.
+/// still held by the task of an ended subscription is awaited before binding it again.
 ///
-/// Returns the local endpoint (IP + ephemeral port) to use in the SD Subscribe message.
+/// Returns the local endpoint (IP + ephemeral port) to use in the SD Subscribe message,
+/// and the lease to store in every `ClientSubscription` served by the socket.
 async fn spawn_udp_subscription_socket<U: UdpSocket>(
     state: &mut RuntimeState,
     unicast_ip: Ipv4Addr,
-    events_tx: mpsc::Sender<crate::Event>,
+    events_tx: &mpsc::Sender<crate::Event>,
     service_id: crate::ServiceId,
     instance_id: crate::InstanceId,
     eventgroup_id: u16,
     local_port: PortSpec,
-) -> std::io::Result<SocketAddrV4> {
+) -> std::io::Result<(SocketAddrV4, DedicatedSocketLease)> {
     if let PortSpec::Fixed(port) = local_port {
         await_released_subscription_socket(state, port).await;
     }
@@ -196,18 +203,29 @@ async fn spawn_udp_subscription_socket<U: UdpSocket>(
 
     // Spawn task to receive events on this dedicated socket
     let weak_events_tx = events_tx.downgrade();
+    let events_tx = events_tx.clone();
+    let (lease_tx, mut lease_rx) = mpsc::channel::<std::convert::Infallible>(1);
+    let weak_lease_tx = lease_tx.downgrade();
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         let mut drops = DroppedEventTracker::default();
         loop {
-            // Wait for a datagram, or for the Subscription (receiver) to be dropped:
-            // the server stops sending after StopSubscribe, so waiting for the next
-            // datagram alone would keep the socket (and its port) bound indefinitely.
+            // Wait for a datagram, for the Subscription (receiver) to be dropped, or for
+            // the runtime to remove the subscription: the server stops sending after
+            // StopSubscribe or StopOffer, so waiting for the next datagram alone would keep
+            // the socket (and its port) bound indefinitely.
             let received = tokio::select! {
                 result = socket.recv_from(&mut buf) => result,
                 () = events_tx.closed() => {
                     tracing::debug!(
                         "Subscription dropped for socket {}, shutting down receiver task",
+                        local_endpoint
+                    );
+                    break;
+                }
+                _ = lease_rx.recv() => {
+                    tracing::debug!(
+                        "Subscription removed for socket {}, shutting down receiver task",
                         local_endpoint
                     );
                     break;
@@ -321,10 +339,11 @@ async fn spawn_udp_subscription_socket<U: UdpSocket>(
         DedicatedSubscriptionSocket {
             task,
             events_tx: weak_events_tx,
+            lease: weak_lease_tx,
         },
     );
 
-    Ok(local_endpoint)
+    Ok((local_endpoint, DedicatedSocketLease::new(lease_tx)))
 }
 
 /// Complete a UDP subscription: record state and queue the SD Subscribe message.
@@ -342,7 +361,7 @@ fn complete_udp_subscription(
     events_tx: &mpsc::Sender<Event>,
     response: tokio::sync::oneshot::Sender<crate::error::Result<u64>>,
     endpoint: SocketAddrV4,
-    has_dedicated_socket: bool,
+    dedicated_socket: Option<&DedicatedSocketLease>,
     sd_endpoint: SocketAddrV4,
 ) {
     let eventgroups_to_subscribe = state.record_subscription_state(
@@ -352,7 +371,7 @@ fn complete_udp_subscription(
         events_tx,
         response,
         endpoint,
-        has_dedicated_socket,
+        dedicated_socket,
         0,
         Transport::Udp,
     );
@@ -625,7 +644,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
                 &incoming_events_channel,
                 result_response_channel,
                 reused_endpoint,
-                false,
+                None,
                 sd_endpoint,
             );
             return;
@@ -635,7 +654,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
         match spawn_udp_subscription_socket::<U>(
             state,
             endpoint_ip,
-            incoming_events_channel.clone(),
+            &incoming_events_channel,
             service_id,
             instance_id,
             *eventgroup_ids.first(),
@@ -643,7 +662,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
         )
         .await
         {
-            Ok(dedicated_endpoint) => {
+            Ok((dedicated_endpoint, lease)) => {
                 tracing::debug!(
                     "Created dedicated UDP socket {} for subscription to {:04x}:{:04x} eventgroups {:?} (no reusable endpoint)",
                     dedicated_endpoint,
@@ -667,7 +686,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
                     &incoming_events_channel,
                     result_response_channel,
                     dedicated_endpoint,
-                    true,
+                    Some(&lease),
                     sd_endpoint,
                 );
                 return;
@@ -698,7 +717,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
             match spawn_udp_subscription_socket::<U>(
                 state,
                 endpoint_ip,
-                incoming_events_channel.clone(),
+                &incoming_events_channel,
                 service_id,
                 instance_id,
                 *eventgroup_ids.first(),
@@ -706,7 +725,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
             )
             .await
             {
-                Ok(dedicated_endpoint) => {
+                Ok((dedicated_endpoint, lease)) => {
                     state.register_subscription_endpoint(
                         dedicated_endpoint.port(),
                         service_id.value(),
@@ -721,7 +740,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
                         &incoming_events_channel,
                         result_response_channel,
                         dedicated_endpoint,
-                        true,
+                        Some(&lease),
                         sd_endpoint,
                     );
                     return;
@@ -754,7 +773,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
         &incoming_events_channel,
         result_response_channel,
         endpoint_for_subscribe,
-        false,
+        None,
         sd_endpoint,
     );
 }
@@ -791,7 +810,7 @@ pub fn handle_unsubscribe(
         let removed = subs
             .iter()
             .find(|s| s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id)
-            .map(|s| (s.local_endpoint, s.transport, s.has_dedicated_socket));
+            .map(|s| (s.local_endpoint, s.transport, s.dedicated_socket.is_some()));
 
         let removed_endpoint = removed.map(|(endpoint, _, _)| endpoint);
         let transport = removed.map(|(_, transport, _)| transport);
@@ -1047,7 +1066,7 @@ pub fn handle_incoming_notification(
         let mut delivered: Vec<u64> = Vec::new();
         for sub in subs {
             // UDP subscriptions have dedicated sockets and skip this path entirely
-            if sub.has_dedicated_socket {
+            if sub.dedicated_socket.is_some() {
                 continue; // This subscription receives events on its own dedicated socket
             }
 

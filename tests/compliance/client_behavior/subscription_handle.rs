@@ -582,6 +582,167 @@ fn test_dangling_subscription_cannot_unsubscribe() {
     sim.run().unwrap();
 }
 
+/// A subscription served by a dedicated UDP socket (fixed client port) must end
+/// (`next()` returns `None`) when the server stops offering, and the runtime must
+/// release the socket, even while the application still holds the `Subscription`.
+#[test_log::test]
+fn test_stop_offer_ends_dedicated_socket_subscription() {
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    const CLIENT_PORT: u16 = 49634;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", move || async move {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering = runtime
+            .offer(SERVICE_A_ID, InstanceId::Id(0x0001))
+            .version(SERVICE_A_VERSION.0, SERVICE_A_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        let event_handle = offering
+            .event(EventId::new(0x8001).unwrap())
+            .eventgroup(EventgroupId::new(1).unwrap())
+            .create()
+            .await
+            .unwrap();
+
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            event_handle.notify("test".as_bytes()).await.unwrap();
+        }
+        // No datagram may follow the StopOffer: the socket must be released without one.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        tracing::info!("Server: Dropping offering to stop offering");
+        drop(event_handle);
+        drop(offering);
+        // Keep the runtime alive so the StopOffer is sent.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        let runtime = crate::helpers::turmoil_builder("client")
+            .transport_policy(TransportPolicy::new(vec![
+                TransportPreference::udp().with_port(CLIENT_PORT),
+            ]))
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let service = runtime
+            .find(SERVICE_A_ID)
+            .instance(InstanceId::Id(1))
+            .await
+            .unwrap();
+
+        let mut subscription = service
+            .subscribe(EventgroupId::new(1).unwrap())
+            .await
+            .unwrap();
+
+        let mut event_count = 0;
+        while tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .expect("next() must return None after the server stops offering")
+            .is_some()
+        {
+            event_count += 1;
+        }
+        assert!(event_count > 0, "no event arrived on the dedicated socket");
+
+        // The socket task ends on its next poll once the subscription has ended.
+        // Turmoil binds every UDP socket to the unspecified address.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rebound =
+            turmoil::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, CLIENT_PORT)).await;
+        assert!(
+            rebound.is_ok(),
+            "port {CLIENT_PORT} still bound after StopOffer: {rebound:?}"
+        );
+
+        drop(subscription);
+        runtime.shutdown().await;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// A `subscribe()` future cancelled after its Subscribe command was sent never yields a
+/// `Subscription`, so no Unsubscribe is sent. Its dedicated socket must still be released
+/// once the event receiver is dropped, without waiting for a datagram.
+#[test_log::test]
+fn test_cancelled_subscribe_releases_dedicated_socket() {
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    const CLIENT_PORT: u16 = 49635;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", move || async move {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let _offering = runtime
+            .offer(SERVICE_A_ID, InstanceId::Id(0x0001))
+            .version(SERVICE_A_VERSION.0, SERVICE_A_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        // Never notify: no datagram may end the client's socket task.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        let runtime = crate::helpers::turmoil_builder("client")
+            .transport_policy(TransportPolicy::new(vec![
+                TransportPreference::udp().with_port(CLIENT_PORT),
+            ]))
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let service = runtime
+            .find(SERVICE_A_ID)
+            .instance(InstanceId::Id(1))
+            .await
+            .unwrap();
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(1),
+            service.subscribe(EventgroupId::new(1).unwrap()).subscribe(),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "subscribe() must still be awaiting its ACK"
+        );
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let rebound =
+            turmoil::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, CLIENT_PORT)).await;
+        assert!(
+            rebound.is_ok(),
+            "port {CLIENT_PORT} still bound after subscribe() was cancelled: {rebound:?}"
+        );
+
+        runtime.shutdown().await;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 #[test_log::test]
 fn test_two_subscribers_get_events() {
     let mut sim = turmoil::Builder::new()
