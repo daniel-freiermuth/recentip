@@ -1470,4 +1470,134 @@ mod tests {
             "TCP subscriber must not receive UDP event"
         );
     }
+
+    // ------------------------------------------------------------------------
+    // SubscribeEventgroup ACK/NACK bookkeeping
+    // ------------------------------------------------------------------------
+
+    fn ack(eventgroup_id: u16) -> crate::wire::SdEntry {
+        crate::wire::SdEntry::subscribe_eventgroup_ack(
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+            SUB_KEY.major_version,
+            eventgroup_id,
+            3,
+            0,
+        )
+    }
+
+    fn nack(eventgroup_id: u16) -> crate::wire::SdEntry {
+        crate::wire::SdEntry::subscribe_eventgroup_nack(
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+            SUB_KEY.major_version,
+            eventgroup_id,
+            0,
+        )
+    }
+
+    /// Records a UDP subscription on the shared client RPC endpoint.
+    /// Returns its response receiver and the eventgroups it must send a
+    /// Subscribe for (those it is the first waiter of).
+    fn record_on_shared_endpoint(
+        state: &mut RuntimeState,
+        subscription_id: u64,
+        eventgroup_ids: &vec1::Vec1<u16>,
+        events_tx: &mpsc::Sender<crate::Event>,
+    ) -> (oneshot::Receiver<Result<u64>>, Vec<u16>) {
+        let (response_tx, response_rx) = oneshot::channel();
+        let to_subscribe = state.record_subscription_state(
+            SUB_KEY,
+            subscription_id,
+            eventgroup_ids,
+            events_tx,
+            response_tx,
+            state.client_rpc_endpoint,
+            false,
+            0,
+            Transport::Udp,
+        );
+        (response_rx, to_subscribe)
+    }
+
+    /// A NACK fails the whole subscription, so it must stop counting as a
+    /// waiter of its other eventgroups: the next subscriber of such an
+    /// eventgroup is the first waiter again and sends its own Subscribe.
+    #[test_log::test]
+    fn nack_releases_failed_subscription_as_waiter_of_other_eventgroups() {
+        let mut state = test_state();
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (mut failed_rx, _) =
+            record_on_shared_endpoint(&mut state, 7, &vec1::vec1![0x0001, 0x0002], &events_tx);
+
+        crate::runtime::sd::handle_subscribe_nack(&nack(0x0001), &mut state);
+        assert!(matches!(
+            failed_rx.try_recv(),
+            Ok(Err(crate::error::Error::SubscriptionRejected))
+        ));
+
+        let (_rx, to_subscribe) =
+            record_on_shared_endpoint(&mut state, 8, &vec1::vec1![0x0002], &events_tx);
+        assert_eq!(
+            to_subscribe,
+            vec![0x0002],
+            "the rejected subscription must not keep 0x0002 pending for the next subscriber"
+        );
+    }
+
+    /// A NACK for one subscription must leave a concurrent subscription of the
+    /// same service intact: it still completes on its own ACK and still
+    /// receives events, while the rejected subscription receives none.
+    #[test_log::test]
+    fn nack_leaves_concurrent_subscription_of_same_service_intact() {
+        let mut state = test_state();
+        let server: SocketAddrV4 = "127.0.0.1:30509".parse().unwrap();
+        discover_udp_service(&state, server);
+
+        let (rejected_tx, mut rejected_events) = mpsc::channel(16);
+        let (surviving_tx, mut surviving_events) = mpsc::channel(16);
+        let (mut rejected_rx, _) =
+            record_on_shared_endpoint(&mut state, 7, &vec1::vec1![0x0001, 0x0002], &rejected_tx);
+        let (mut surviving_rx, to_subscribe) =
+            record_on_shared_endpoint(&mut state, 8, &vec1::vec1![0x0002], &surviving_tx);
+        assert!(
+            to_subscribe.is_empty(),
+            "0x0002 is already pending, so no second Subscribe is needed"
+        );
+
+        crate::runtime::sd::handle_subscribe_nack(&nack(0x0001), &mut state);
+        assert!(matches!(
+            rejected_rx.try_recv(),
+            Ok(Err(crate::error::Error::SubscriptionRejected))
+        ));
+        assert!(
+            surviving_rx.try_recv().is_err(),
+            "the NACK of 0x0001 must not answer a subscription to 0x0002 only"
+        );
+
+        crate::runtime::sd::handle_subscribe_ack(&ack(0x0002), &mut state);
+        assert!(
+            matches!(surviving_rx.try_recv(), Ok(Ok(8))),
+            "the surviving subscription must complete on its own ACK"
+        );
+
+        crate::runtime::client::handle_incoming_notification(
+            &notification_header(0x8001),
+            bytes::Bytes::from_static(b"payload"),
+            server,
+            &state,
+            0,
+            Transport::Udp,
+        );
+        assert_eq!(
+            drain(&mut surviving_events),
+            1,
+            "surviving subscription receives the event"
+        );
+        assert_eq!(
+            drain(&mut rejected_events),
+            0,
+            "rejected subscription receives nothing"
+        );
+    }
 }
