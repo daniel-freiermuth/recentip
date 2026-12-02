@@ -1320,12 +1320,20 @@ mod tests {
     const SUB_PORT: u16 = 40000;
 
     fn unsubscribe(state: &mut RuntimeState, eventgroup_id: u16) {
+        unsubscribe_subscription(state, eventgroup_id, 7);
+    }
+
+    fn unsubscribe_subscription(
+        state: &mut RuntimeState,
+        eventgroup_id: u16,
+        subscription_id: u64,
+    ) {
         crate::runtime::client::handle_unsubscribe(
             ServiceId::new(SUB_KEY.service_id).unwrap(),
             InstanceId::new(SUB_KEY.instance_id).unwrap(),
             SUB_KEY.major_version,
             eventgroup_id,
-            7,
+            subscription_id,
             state,
             &mut Vec::new(),
         );
@@ -1535,6 +1543,112 @@ mod tests {
             state.find_reusable_subscription_endpoint(SUB_KEY.service_id, SUB_KEY.instance_id),
             Some(rpc_endpoint.port()),
             "the client RPC port must be reusable by the service whose subscription on it was dropped"
+        );
+    }
+
+    /// TCP subscriptions that reuse the RPC connection share one endpoint, which
+    /// the server tracks as a single subscriber. Dropping one of them must not
+    /// StopSubscribe that endpoint while another subscription to the eventgroup
+    /// still uses it; dropping the last one must.
+    #[test_log::test]
+    fn unsubscribing_one_of_two_subscriptions_sharing_an_endpoint_keeps_it_subscribed() {
+        let mut state = test_state();
+        let server: SocketAddrV4 = "127.0.0.1:30509".parse().unwrap();
+        state.discovered.insert(
+            SUB_KEY,
+            DiscoveredService {
+                offered_endpoints: OfferedEndpoints::TcpOnly(server),
+                sd_endpoint: server,
+                minor_version: 0,
+                ttl_expires: Instant::now() + std::time::Duration::from_secs(60),
+            },
+        );
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        for subscription_id in [7, 8] {
+            let (response_tx, _response_rx) = oneshot::channel();
+            state.record_subscription_state(
+                SUB_KEY,
+                subscription_id,
+                &[0x0001],
+                &events_tx,
+                response_tx,
+                "127.0.0.1:40000".parse().unwrap(),
+                false,
+                0,
+                Transport::Tcp,
+            );
+        }
+
+        unsubscribe_subscription(&mut state, 0x0001, 7);
+        assert!(
+            state.pending_unicast_sd.is_empty(),
+            "the endpoint must stay subscribed while subscription 8 still uses it"
+        );
+
+        unsubscribe_subscription(&mut state, 0x0001, 8);
+        assert_eq!(
+            state.pending_unicast_sd.len(),
+            1,
+            "dropping the endpoint's last subscription must StopSubscribe it"
+        );
+    }
+
+    /// A NACK for one eventgroup of a multi-eventgroup subscription fails that
+    /// whole subscription and must leave the service's other subscriptions alone.
+    #[test_log::test]
+    fn nack_of_multi_eventgroup_subscription_removes_only_that_subscription() {
+        let mut state = test_state();
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (response_tx, _response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            SUB_KEY,
+            7,
+            &[0x0003],
+            &events_tx,
+            response_tx,
+            "127.0.0.1:40000".parse().unwrap(),
+            false,
+            0,
+            Transport::Udp,
+        );
+        crate::runtime::sd::handle_subscribe_ack(&ack(0x0003), &mut state);
+
+        let (response_tx, mut response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            SUB_KEY,
+            8,
+            &[0x0001, 0x0002],
+            &events_tx,
+            response_tx,
+            "127.0.0.1:40001".parse().unwrap(),
+            false,
+            0,
+            Transport::Udp,
+        );
+        let nack = crate::wire::SdEntry::subscribe_eventgroup_nack(
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+            SUB_KEY.major_version,
+            0x0002,
+            0,
+        );
+        crate::runtime::sd::handle_subscribe_nack(&nack, &mut state, &mut Vec::new());
+
+        assert!(matches!(
+            response_rx.try_recv(),
+            Ok(Err(crate::error::Error::SubscriptionRejected))
+        ));
+        let remaining: Vec<_> = state
+            .subscriptions
+            .get(&SUB_KEY)
+            .into_iter()
+            .flatten()
+            .map(|s| (s.subscription_id, s.eventgroup_id))
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![(7, 0x0003)],
+            "only the NACKed subscription may be removed, with all its eventgroups"
         );
     }
 
