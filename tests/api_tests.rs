@@ -2476,3 +2476,67 @@ fn drop_offering_under_saturated_command_channel_stops_offer() {
         "StopOffer must be observed on the network after dropping the offering"
     );
 }
+
+/// `SomeIp::shutdown` must stop the runtime even while handles that keep the
+/// command channel open are still alive: every offer is withdrawn with a
+/// StopOffer by the time `shutdown()` returns.
+#[test_log::test]
+fn shutdown_withdraws_offers_of_still_held_offerings() {
+    let unavailable_seen = Arc::new(AtomicBool::new(false));
+    let unavailable_clone = Arc::clone(&unavailable_seen);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        // Let the monitor start first so it sees the offer lifecycle.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        runtime.shutdown().await;
+
+        // The offering outlives the monitor's observation window, so only the
+        // shutdown itself can produce the StopOffer.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(offering);
+        Ok(())
+    });
+
+    sim.client("monitor", async move {
+        let runtime = crate::helpers::start_turmoil_runtime("monitor").await;
+        let mut sd_events = runtime.monitor_sd().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), sd_events.recv()).await {
+                Ok(Some(recentip::SdEvent::ServiceUnavailable {
+                    service_id: TEST_SERVICE_ID,
+                    instance_id: 0x0001,
+                })) => {
+                    unavailable_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => break,
+            }
+        }
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    assert!(
+        unavailable_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "shutdown() must send StopOffer even while the ServiceOffering is still held"
+    );
+}
