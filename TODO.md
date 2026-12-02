@@ -81,6 +81,7 @@ Implementation approach:
 
 Items not yet scheduled:
 
+- Next release must be a minor bump (0.5.0): public `Error` variants `ServiceUnavailable`, `NotSubscribed`, `ChannelFull` were removed (never constructed); downstream matches naming them stop compiling
 - Confirm first GitHub CI run after the Node 24 action bump (checkout/upload-artifact/setup-python@v7) is green and still publishes `coverage-report`, `requirement-coverage`, `mutants-diff` artifacts
 - Mutation job: a test hung by a mutant turns it into TIMEOUT even when another test already failed, because nextest's fail-fast waits for running tests. Evaluate running the mutation tests with `--max-fail 1:immediate` (e.g. a nextest profile used via `additional_cargo_test_args` in `.cargo/mutants.toml`); if the failing test reliably gets a test thread before hung ones occupy all of them, the `ConnectionReceiver::recv` `exclude_re` entry could go
 - `build.rs` emits `rerun-if-changed=.git/HEAD`; in a git worktree `.git` is a file, the path never exists and cargo reruns the build script and recompiles `recentip` on every invocation (also makes local `cargo mutants --timeout 60` report TIMEOUT). Resolve the real HEAD path (e.g. `git rev-parse --git-path HEAD`) or drop the line
