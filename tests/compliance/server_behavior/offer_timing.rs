@@ -23,7 +23,6 @@
 //! so we're lenient on early intervals and strict on later ones.
 
 use super::helpers::{TEST_SERVICE_ID, TEST_SERVICE_VERSION, covers, parse_sd_message};
-use crate::helpers::DEFAULT_SD_MULTICAST;
 #[cfg(feature = "slow-tests")]
 use crate::helpers::configure_tracing;
 #[cfg(feature = "slow-tests")]
@@ -110,11 +109,9 @@ proptest! {
         sim.host("server", move || {
             async move {
                 tokio::time::sleep(Duration::from_millis(cyclic_delay_ms)).await; // Startup delay
-                let runtime = recentip::configure()
+                let runtime = crate::helpers::turmoil_builder("server")
                     .cyclic_offer_delay(delay)
                     .offer_ttl(ttl)
-                    .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                    .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
                     .start_turmoil()
                     .await
                     .unwrap();
@@ -265,11 +262,9 @@ fn cyclic_offers_basic_timing() {
     let timestamps_clone = Arc::clone(&timestamps);
 
     sim.host("server", move || async move {
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("server")
             .cyclic_offer_delay(CYCLIC_DELAY_MS)
             .offer_ttl(OFFER_TTL)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
             .start_turmoil()
             .await
             .unwrap();

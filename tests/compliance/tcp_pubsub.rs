@@ -22,7 +22,6 @@
 //! 3. TCP connection handling (reconnection, cleanup)
 //! 4. Large payload handling (TCP advantage over UDP)
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::prelude::*;
 
 use recentip::Transport;
@@ -99,9 +98,7 @@ fn tcp_basic_subscribe_and_receive_events() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -200,9 +197,7 @@ fn tcp_multiple_subscribers_receive_events() {
     sim.client("client1", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client1")))
+        let runtime = crate::helpers::turmoil_builder("client1")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -230,9 +225,7 @@ fn tcp_multiple_subscribers_receive_events() {
     sim.client("client2", async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client2")))
+        let runtime = crate::helpers::turmoil_builder("client2")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -333,9 +326,7 @@ fn tcp_large_payload_events() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -459,9 +450,7 @@ fn tcp_different_eventgroups() {
     sim.client("client1", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client1")))
+        let runtime = crate::helpers::turmoil_builder("client1")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -490,9 +479,7 @@ fn tcp_different_eventgroups() {
     sim.client("client2", async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client2")))
+        let runtime = crate::helpers::turmoil_builder("client2")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -593,9 +580,7 @@ fn dual_stack_service_client_prefers_tcp() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Client prefers TCP
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -680,9 +665,7 @@ fn dual_stack_service_client_prefers_udp() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Client prefers UDP (default)
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Udp)
             .start_turmoil()
             .await
@@ -774,9 +757,7 @@ fn tcp_only_server_udp_preferring_client() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Client prefers UDP, but server is TCP-only
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Udp) // Preference, not requirement
             .start_turmoil()
             .await
@@ -900,9 +881,7 @@ fn tcp_slow_service_doesnt_block_other_services() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1075,9 +1054,7 @@ fn tcp_concurrent_subscriptions_isolated_event_delivery() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1217,9 +1194,7 @@ fn tcp_subscription_reusing_rpc_connection_receives_events() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1341,9 +1316,7 @@ fn tcp_stop_offer_of_one_service_keeps_shared_connection_for_other() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1466,9 +1439,7 @@ fn tcp_concurrent_subscriptions_same_eventgroup_both_receive_events() {
 
         // Infinite subscribe TTL disables offer-triggered renewal, so a
         // missing initial Subscribe is never repaired.
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .subscribe_ttl(0xFF_FFFF)
             .start_turmoil()

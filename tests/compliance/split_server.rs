@@ -11,7 +11,6 @@
 //! - Server side: "on the wire" using raw packet builders
 //! - Client side: library under test
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use bytes::BytesMut;
 use recentip::prelude::*;
 
@@ -504,9 +503,7 @@ fn split_server_tcp_rpc() {
 
     // Client
     sim.client("client", async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .magic_cookies(true)
             .start_turmoil()
             .await
@@ -713,9 +710,7 @@ fn split_server_tcp_pubsub() {
 
     // Client: Subscribes and receives events via TCP
     sim.client("client", async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .magic_cookies(true)
             .start_turmoil()
             .await
@@ -1143,9 +1138,7 @@ fn split_server_tcp_pubsub_server_reboot() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .magic_cookies(true)
             .start_turmoil()
             .await
@@ -1672,9 +1665,7 @@ fn split_server_tcp_pubsub_isolated_peer_reboot() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .magic_cookies(true)
             .start_turmoil()
             .await

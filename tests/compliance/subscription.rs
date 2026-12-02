@@ -4,7 +4,6 @@
 //!
 //! Reference: someip-sd.rst (Eventgroup entries and subscription handling)
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::handle::ServiceEvent;
 use recentip::prelude::*;
 
@@ -735,10 +734,7 @@ fn multi_eventgroup_subscription_lifecycle() {
         async move {
             let runtime = tokio::time::timeout(
                 Duration::from_secs(5),
-                recentip::configure()
-                    .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                    .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
-                    .start_turmoil(),
+                crate::helpers::turmoil_builder("server").start_turmoil(),
             )
             .await
             .expect("Timeout starting UDP server runtime")
@@ -879,9 +875,7 @@ fn multi_eventgroup_subscription_lifecycle() {
 
         let runtime = tokio::time::timeout(
             Duration::from_secs(5),
-            recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+            crate::helpers::turmoil_builder("client")
                 .start_turmoil(),
         )
         .await
@@ -1116,10 +1110,7 @@ fn multi_eventgroup_subscription_lifecycle_tcp() {
         async move {
             let runtime = tokio::time::timeout(
                 Duration::from_secs(5),
-                recentip::configure()
-                    .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                    .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
-                    .start_turmoil(),
+                crate::helpers::turmoil_builder("server").start_turmoil(),
             )
             .await
             .expect("Timeout starting TCP server runtime")
@@ -1311,9 +1302,7 @@ fn multi_eventgroup_subscription_lifecycle_tcp() {
     sim.client("client", async move {
         let runtime = tokio::time::timeout(
             Duration::from_secs(5),
-            recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+            crate::helpers::turmoil_builder("client")
                 .preferred_transport(recentip::Transport::Tcp)
                 .start_turmoil(),
         )

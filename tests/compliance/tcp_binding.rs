@@ -19,7 +19,6 @@
 //! - feat_req_someip_702: Multiple messages per segment supported
 //! - feat_req_someipsd_872: Reboot detection triggers TCP reset
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use crate::helpers::configure_tracing;
 use crate::wire_format::helpers::{
     ParsedSdMessage, SdEntryType, SdOfferBuilder, SdSubscribeAckBuilder, parse_sd_packet,
@@ -54,9 +53,7 @@ fn client_opens_tcp_connection() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -87,9 +84,7 @@ fn client_opens_tcp_connection() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -136,9 +131,7 @@ fn single_tcp_connection_reused() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -173,9 +166,7 @@ fn single_tcp_connection_reused() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -225,9 +216,7 @@ fn client_reestablishes_connection() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -259,9 +248,7 @@ fn client_reestablishes_connection() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -320,9 +307,7 @@ fn each_message_has_own_header() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -358,9 +343,7 @@ fn each_message_has_own_header() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -407,9 +390,7 @@ fn multiple_messages_per_segment_parsed() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -443,9 +424,7 @@ fn multiple_messages_per_segment_parsed() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -494,9 +473,7 @@ fn connection_lost_fails_pending_requests() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -522,9 +499,7 @@ fn connection_lost_fails_pending_requests() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -583,9 +558,7 @@ fn magic_cookie_recognized() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .magic_cookies(true)
             .start_turmoil()
@@ -612,9 +585,7 @@ fn magic_cookie_recognized() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .magic_cookies(true)
             .start_turmoil()
@@ -663,9 +634,7 @@ fn tcp_segment_starts_with_magic_cookie() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .magic_cookies(true)
             .start_turmoil()
@@ -693,9 +662,7 @@ fn tcp_segment_starts_with_magic_cookie() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .magic_cookies(true)
             .start_turmoil()
@@ -748,9 +715,7 @@ fn only_one_magic_cookie_per_segment() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .magic_cookies(true)
             .start_turmoil()
@@ -780,9 +745,7 @@ fn only_one_magic_cookie_per_segment() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .magic_cookies(true)
             .start_turmoil()
@@ -868,9 +831,7 @@ fn server_closes_tcp_connection_on_length_below_header_size() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -969,9 +930,7 @@ fn client_closes_tcp_connection_on_length_below_header_size() {
         .build();
 
     sim.host("lib_client", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_client")))
+        let runtime = crate::helpers::turmoil_builder("lib_client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1052,9 +1011,7 @@ fn tcp_header_format_matches_udp() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1079,9 +1036,7 @@ fn tcp_header_format_matches_udp() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1135,9 +1090,7 @@ fn tcp_loss_does_not_reset_session_id() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1169,9 +1122,7 @@ fn tcp_loss_does_not_reset_session_id() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1234,9 +1185,7 @@ fn reboot_detection_resets_tcp_connections() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1278,9 +1227,7 @@ fn reboot_detection_resets_tcp_connections() {
     sim.client("client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -1506,10 +1453,8 @@ fn tcp_cleanup_on_server_stop_offer() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1598,9 +1543,7 @@ fn tcp_cleanup_after_server_crash_allows_reconnection() {
 
     // Server offering TCP service (will be crashed and restarted)
     sim.host("server", move || async move {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .preferred_transport(Transport::Tcp)
             .offer_ttl(offer_ttl_s)
             .cyclic_offer_delay(offer_ttl_s as u64 * 1000 / 3)
@@ -1641,11 +1584,9 @@ fn tcp_cleanup_after_server_crash_allows_reconnection() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .subscribe_ttl(60) // 60 second TTL
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1915,10 +1856,8 @@ fn tcp_connection_closed_on_client_shutdown() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -2187,9 +2126,7 @@ fn server_detects_client_reboot_clears_subscriptions() {
         let test_done = Arc::clone(&test_complete_clone);
 
         async move {
-            let runtime = recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_server")))
+            let runtime = crate::helpers::turmoil_builder("lib_server")
                 .preferred_transport(Transport::Tcp)
                 .start_turmoil()
                 .await
@@ -2876,9 +2813,7 @@ fn client_detects_server_reboot_from_subscribe_ack_session_regression() {
     sim.client("lib_client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_client")))
+        let runtime = crate::helpers::turmoil_builder("lib_client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -3410,9 +3345,7 @@ fn client_detects_server_reboot_closes_server_tcp_connections() {
     sim.client("lib_client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_client")))
+        let runtime = crate::helpers::turmoil_builder("lib_client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -3631,9 +3564,7 @@ fn server_detects_client_reboot_clears_subscriptions_port_reuse() {
         let test_done = Arc::clone(&test_complete_clone);
 
         async move {
-            let runtime = recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_server")))
+            let runtime = crate::helpers::turmoil_builder("lib_server")
                 .preferred_transport(Transport::Tcp)
                 .start_turmoil()
                 .await
@@ -4249,9 +4180,7 @@ fn client_closes_tcp_on_server_reboot_detection() {
     sim.client("lib_client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_client")))
+        let runtime = crate::helpers::turmoil_builder("lib_client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -4654,9 +4583,7 @@ fn client_detects_server_reboot_tcp_connections() {
     sim.client("lib_client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_client")))
+        let runtime = crate::helpers::turmoil_builder("lib_client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await

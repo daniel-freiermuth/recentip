@@ -16,7 +16,6 @@ use crate::client_behavior::helpers::{
 
 use super::helpers::*;
 use crate::covers;
-use crate::helpers::DEFAULT_SD_MULTICAST;
 
 /// feat_req_someipsd_141: SD Service ID is 0xFFFF
 /// feat_req_someipsd_142: SD Method ID is 0x8100
@@ -246,10 +245,8 @@ fn offer_service_ttl_on_wire() {
 
     // Server with custom offer_ttl
     sim.host("server", || async {
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("server")
             .offer_ttl(CUSTOM_OFFER_TTL)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
             .start_turmoil()
             .await
             .unwrap();
@@ -385,10 +382,8 @@ fn subscribe_eventgroup_ttl_on_wire() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .subscribe_ttl(CUSTOM_SUBSCRIBE_TTL)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -473,10 +468,8 @@ fn find_service_ttl_on_wire() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .find_ttl(CUSTOM_FIND_TTL)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
