@@ -306,6 +306,94 @@ fn offer_service_ttl_on_wire() {
     sim.run().unwrap();
 }
 
+/// feat_req_someipsd_821: On shutdown, StopOfferService is sent for all offered services
+/// feat_req_someipsd_262: StopOfferService fields match the OfferService being stopped
+///
+/// Offerings stay alive across `shutdown()`, so the shutdown path (not handle drop)
+/// must emit the StopOffer entries.
+#[test_log::test]
+fn stop_offer_for_all_services_on_shutdown() {
+    covers!(feat_req_someipsd_821, feat_req_someipsd_262);
+    // (service_id, major_version, minor_version); distinct versions catch field mix-ups
+    const SERVICES: [(u16, u8, u32); 2] = [(0x1234, 3, 7), (0x5678, 5, 9)];
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let mut offerings = Vec::new();
+        for (service_id, major, minor) in SERVICES {
+            offerings.push(
+                runtime
+                    .offer(service_id, InstanceId::Id(0x0001))
+                    .version(major, minor)
+                    .udp()
+                    .start()
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        runtime.shutdown().await;
+        drop(offerings);
+
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    sim.client("raw_observer", async move {
+        let socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+
+        let mut buf = [0u8; 1500];
+        let mut stopped = Vec::new();
+
+        // Offers (TTL>0) arrive first; keep reading until both StopOffers or the deadline
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while stopped.len() < SERVICES.len() && tokio::time::Instant::now() < deadline {
+            let result =
+                tokio::time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf)).await;
+
+            if let Ok(Ok((len, _from))) = result {
+                if let Some((_header, sd_msg)) = parse_sd_message(&buf[..len]) {
+                    stopped.extend(
+                        sd_msg
+                            .entries
+                            .iter()
+                            .filter(|e| e.entry_type as u8 == 0x01 && e.ttl == 0)
+                            .map(|e| {
+                                (
+                                    e.service_id,
+                                    e.instance_id,
+                                    e.major_version,
+                                    e.minor_version,
+                                )
+                            }),
+                    );
+                }
+            }
+        }
+
+        stopped.sort_unstable();
+        let expected: Vec<_> = SERVICES
+            .iter()
+            .map(|&(service_id, major, minor)| (service_id, 0x0001, major, minor))
+            .collect();
+        assert_eq!(
+            stopped, expected,
+            "Shutdown should send one StopOffer per offered service with the offered versions"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 /// feat_req_someipsd_109: Eventgroup Entry Type Format (includes TTL field)
 /// feat_req_someipsd_431: Client sends SubscribeEventgroup entries
 ///
