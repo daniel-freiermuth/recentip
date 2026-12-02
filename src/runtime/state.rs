@@ -1257,18 +1257,37 @@ mod tests {
     }
 
     fn record(state: &mut RuntimeState, eventgroup_ids: &[u16]) -> oneshot::Receiver<Result<u64>> {
+        record_udp_on_port(state, 7, eventgroup_ids, SUB_PORT)
+    }
+
+    fn record_udp_on_port(
+        state: &mut RuntimeState,
+        subscription_id: u64,
+        eventgroup_ids: &[u16],
+        port: u16,
+    ) -> oneshot::Receiver<Result<u64>> {
+        record_on(state, subscription_id, eventgroup_ids, port, Transport::Udp)
+    }
+
+    fn record_on(
+        state: &mut RuntimeState,
+        subscription_id: u64,
+        eventgroup_ids: &[u16],
+        port: u16,
+        transport: Transport,
+    ) -> oneshot::Receiver<Result<u64>> {
         let (events_tx, _events_rx) = mpsc::channel(1);
         let (response_tx, response_rx) = oneshot::channel();
         state.record_subscription_state(
             SUB_KEY,
-            7,
+            subscription_id,
             eventgroup_ids,
             &events_tx,
             response_tx,
-            "127.0.0.1:40000".parse().unwrap(),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
             false,
             0,
-            Transport::Udp,
+            transport,
         );
         response_rx
     }
@@ -1509,6 +1528,171 @@ mod tests {
             Some(rpc_endpoint.port()),
             "the client RPC port must be reusable by the service whose subscription on it was dropped"
         );
+    }
+
+    fn is_registered(state: &RuntimeState, port: u16) -> bool {
+        state.find_existing_port_for_spec(PortSpec::Fixed(port)) == Some(port)
+    }
+
+    /// The prune keeps exactly the ports something still listens on or a server still
+    /// sends to: the always-bound client RPC endpoint and every port of a UDP
+    /// subscription. A TCP subscription's local port is no UDP socket and keeps
+    /// nothing.
+    #[test_log::test]
+    fn prune_keeps_rpc_port_and_ports_of_udp_subscriptions_only() {
+        let mut state = test_state();
+        let rpc_port = state.client_rpc_endpoint.port();
+        let (udp_port, tcp_port, unused_port) = (40000, 40001, 40002);
+        let _udp = record_on(&mut state, 7, &[0x0010], udp_port, Transport::Udp);
+        let _tcp = record_on(&mut state, 8, &[0x0020], tcp_port, Transport::Tcp);
+        for port in [rpc_port, udp_port, tcp_port, unused_port] {
+            state.register_subscription_endpoint(port, SUB_KEY.service_id, SUB_KEY.instance_id);
+        }
+
+        state.prune_closed_subscription_endpoints();
+
+        assert!(
+            is_registered(&state, rpc_port),
+            "client RPC port is always bound"
+        );
+        assert!(
+            is_registered(&state, udp_port),
+            "port of a UDP subscription must be kept: the server still sends there"
+        );
+        assert!(
+            !is_registered(&state, tcp_port),
+            "a TCP subscription must not keep a UDP endpoint registered"
+        );
+        assert!(
+            !is_registered(&state, unused_port),
+            "port without subscription or socket must be pruned"
+        );
+    }
+
+    /// Dedicated socket whose receiver task runs until the runtime ends.
+    fn running_socket(events_tx: &mpsc::Sender<crate::Event>) -> DedicatedSubscriptionSocket {
+        DedicatedSubscriptionSocket {
+            task: tokio::spawn(std::future::pending()),
+            events_tx: events_tx.downgrade(),
+        }
+    }
+
+    /// After a StopOffer the subscription state is gone but the application still
+    /// holds the `Subscription`, so its dedicated socket stays bound: the port must
+    /// stay registered instead of being handed to a new bind that cannot succeed.
+    #[tokio::test]
+    async fn prune_keeps_port_of_open_dedicated_socket() {
+        let mut state = test_state();
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        state
+            .dedicated_subscription_sockets
+            .insert(SUB_PORT, running_socket(&events_tx));
+        state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
+
+        state.prune_closed_subscription_endpoints();
+
+        assert!(is_registered(&state, SUB_PORT));
+    }
+
+    /// Once its `Subscription` is dropped, a dedicated socket delivers nothing even
+    /// though its task has not been scheduled to exit yet: the port must be pruned,
+    /// so the next subscription binds (after the task released it) instead of
+    /// reusing a socket that is about to close.
+    #[tokio::test]
+    async fn prune_drops_port_of_socket_whose_subscription_was_dropped() {
+        let mut state = test_state();
+        let (events_tx, events_rx) = mpsc::channel(1);
+        let socket = running_socket(&events_tx);
+        drop(events_rx);
+        assert!(!socket.task.is_finished());
+        state
+            .dedicated_subscription_sockets
+            .insert(SUB_PORT, socket);
+        state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
+
+        state.prune_closed_subscription_endpoints();
+
+        assert!(!is_registered(&state, SUB_PORT));
+    }
+
+    fn nack(eventgroup_id: u16) -> crate::wire::SdEntry {
+        crate::wire::SdEntry::subscribe_eventgroup_nack(
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+            SUB_KEY.major_version,
+            eventgroup_id,
+            0,
+        )
+    }
+
+    /// (eventgroup, endpoint port) of every queued StopSubscribe.
+    fn queued_stop_subscribes(state: &RuntimeState) -> Vec<(u16, u16)> {
+        let mut stops: Vec<(u16, u16)> = state
+            .pending_unicast_sd
+            .iter()
+            .filter_map(|action| match action {
+                Action::SendSd { message, .. } => Some(message),
+                _ => None,
+            })
+            .flat_map(|message| {
+                message
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.entry_type == crate::wire::SdEntryType::SubscribeEventgroup
+                            && entry.ttl == 0
+                    })
+                    .filter_map(|entry| {
+                        message
+                            .get_udp_endpoint(entry)
+                            .map(|endpoint| (entry.eventgroup_id, endpoint.port()))
+                    })
+            })
+            .collect();
+        stops.sort_unstable();
+        stops
+    }
+
+    const OTHER_PORT: u16 = 40001;
+
+    /// A NACK of one eventgroup fails the whole multi-eventgroup subscription; the
+    /// server holds no subscriber for the NACKed eventgroup, but still serves the
+    /// accepted one, which must be stopped.
+    #[test_log::test]
+    fn multi_eventgroup_nack_stops_only_accepted_eventgroups() {
+        let mut state = test_state();
+        discover_udp_service(&state, "127.0.0.1:30490".parse().unwrap());
+        let _response_rx = record(&mut state, &[0x0001, 0x0002]);
+
+        crate::runtime::sd::handle_subscribe_nack(&nack(0x0002), &mut state);
+
+        assert_eq!(queued_stop_subscribes(&state), vec![(0x0001, SUB_PORT)]);
+    }
+
+    /// The server keeps one subscriber per (eventgroup, endpoint): only a remaining
+    /// subscription of the same eventgroup on the same port shares the server-side
+    /// subscription and suppresses the StopSubscribe. One of the same eventgroup on
+    /// another port, or of another eventgroup on the same port, does not.
+    #[test_log::test]
+    fn multi_eventgroup_nack_stops_accepted_eventgroup_unless_shared_on_same_port() {
+        let mut state = test_state();
+        discover_udp_service(&state, "127.0.0.1:30490".parse().unwrap());
+        let _rejected = record(&mut state, &[0x0001, 0x0002]);
+        let _same_eventgroup_other_port = record_udp_on_port(&mut state, 8, &[0x0001], OTHER_PORT);
+        let _other_eventgroup_same_port = record_udp_on_port(&mut state, 9, &[0x0003], SUB_PORT);
+
+        crate::runtime::sd::handle_subscribe_nack(&nack(0x0002), &mut state);
+
+        assert_eq!(queued_stop_subscribes(&state), vec![(0x0001, SUB_PORT)]);
+
+        let mut state = test_state();
+        discover_udp_service(&state, "127.0.0.1:30490".parse().unwrap());
+        let _rejected = record(&mut state, &[0x0001, 0x0002]);
+        let _same_eventgroup_same_port = record_udp_on_port(&mut state, 8, &[0x0001], SUB_PORT);
+
+        crate::runtime::sd::handle_subscribe_nack(&nack(0x0002), &mut state);
+
+        assert_eq!(queued_stop_subscribes(&state), vec![]);
     }
 
     // ------------------------------------------------------------------------
