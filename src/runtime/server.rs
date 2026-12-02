@@ -69,7 +69,7 @@ use crate::error::{Error, Result};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
 use crate::tcp::{ServerTcpMessage, TcpServer};
 use crate::wire::{Header, MessageType};
-use crate::{InstanceId, ReturnCode, ServiceId, Transport};
+use crate::{InstanceId, ReturnCode, ServiceId};
 
 // ============================================================================
 // ASYNC COMMAND HANDLERS (NEED SOCKET CREATION)
@@ -552,10 +552,7 @@ pub fn handle_incoming_request(
     let Some((service_key, offering, rpc_transport)) =
         state.offered.iter().find_map(|(key, svc)| {
             // The socket that received the request is also the one the response goes out on
-            let (endpoint, sender) = match transport {
-                Transport::Tcp => svc.tcp.as_ref().map(|t| (t.endpoint, &t.sender))?,
-                Transport::Udp => svc.udp.as_ref().map(|u| (u.endpoint, &u.sender))?,
-            };
+            let (endpoint, sender) = svc.rpc_socket(transport)?;
             (key.service_id == header.service_id && endpoint.port() == port)
                 .then(|| (key, svc, sender.clone()))
         })
@@ -571,10 +568,8 @@ pub fn handle_incoming_request(
             .offered
             .iter()
             .find(|(_, svc)| {
-                transport == Transport::Tcp
-                    && svc.tcp.as_ref().is_some_and(|t| t.endpoint.port() == port)
-                    || transport == Transport::Udp
-                        && svc.udp.as_ref().is_some_and(|u| u.endpoint.port() == port)
+                svc.rpc_socket(transport)
+                    .is_some_and(|(endpoint, _)| endpoint.port() == port)
             })
             .map(|(k, _)| k)
         else {
@@ -720,10 +715,9 @@ pub fn handle_incoming_fire_forget(
     // If service_key is provided (from server RPC socket), validate service_id matches
     let Some((_, offered)) = state.offered.iter().find(|(key, svc)| {
         key.service_id == header.service_id
-            && (transport == Transport::Tcp
-                && svc.tcp.as_ref().is_some_and(|t| t.endpoint.port() == port)
-                || transport == Transport::Udp
-                    && svc.udp.as_ref().is_some_and(|u| u.endpoint.port() == port))
+            && svc
+                .rpc_socket(transport)
+                .is_some_and(|(endpoint, _)| endpoint.port() == port)
     }) else {
         return;
     };

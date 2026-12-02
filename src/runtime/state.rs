@@ -352,6 +352,19 @@ pub struct OfferedService {
     pub(crate) is_announcing: bool,
 }
 
+impl OfferedService {
+    /// Endpoint and sender of the RPC socket this service is reachable on via `transport`
+    pub(crate) fn rpc_socket(
+        &self,
+        transport: Transport,
+    ) -> Option<(SocketAddrV4, &RpcTransportSender)> {
+        match transport {
+            Transport::Udp => self.udp.as_ref().map(|u| (u.endpoint, &u.sender)),
+            Transport::Tcp => self.tcp.as_ref().map(|t| (t.endpoint, &t.sender)),
+        }
+    }
+}
+
 // ============================================================================
 // DISCOVERED SERVICES (CLIENT-SIDE)
 // ============================================================================
