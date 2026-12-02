@@ -1210,4 +1210,78 @@ mod tests {
         );
         assert_eq!(drops.record_delivery(), Some(1));
     }
+
+    /// The runtime removed a dedicated-socket subscription (`StopOffer`, peer reboot, TTL
+    /// expiry) while the application still holds the ended `Subscription`: its fixed port
+    /// must be bindable again at once, before the socket task got polled.
+    #[cfg(feature = "turmoil")]
+    #[test]
+    fn fixed_port_rebinds_once_runtime_removed_subscription_still_held() -> turmoil::Result {
+        use super::{PortSpec, RuntimeState, mpsc, spawn_udp_subscription_socket};
+        use std::net::Ipv4Addr;
+
+        let mut sim = turmoil::Builder::new().build();
+        sim.client("client", async {
+            let config = crate::config::RuntimeConfig {
+                sd_multicast: crate::config::MulticastAddress::try_from(Ipv4Addr::new(
+                    239, 255, 0, 1,
+                ))?,
+                sd_unicast: crate::config::UnicastAddress::try_from(Ipv4Addr::LOCALHOST)?,
+                sd_port: crate::config::DEFAULT_SD_PORT,
+                single_socket: false,
+                offer_ttl: crate::config::DEFAULT_OFFER_TTL,
+                find_ttl: crate::config::DEFAULT_FIND_TTL,
+                subscribe_ttl: crate::config::DEFAULT_SUBSCRIBE_TTL,
+                cyclic_offer_delay: crate::config::DEFAULT_CYCLIC_OFFER_DELAY,
+                transport_policy: crate::config::TransportPolicy::default(),
+                magic_cookies: false,
+                tcp_keepalive_client: None,
+                tcp_keepalive_server: None,
+            };
+            let (client_rpc_tx, _) = mpsc::channel(1);
+            let mut state = RuntimeState::new(
+                "127.0.0.1:30490".parse()?,
+                "127.0.0.1:49152".parse()?,
+                client_rpc_tx,
+                config,
+            );
+            let service_id = crate::ServiceId::new(0x1234).ok_or("service id")?;
+            let instance_id = crate::InstanceId::new(1).ok_or("instance id")?;
+            // The application keeps the receiver: the event channel stays open.
+            let (events_tx, _subscription) = mpsc::channel(1);
+
+            let (endpoint, lease) = spawn_udp_subscription_socket::<turmoil::net::UdpSocket>(
+                &mut state,
+                Ipv4Addr::UNSPECIFIED,
+                &events_tx,
+                service_id,
+                instance_id,
+                1,
+                PortSpec::Any,
+            )
+            .await?;
+            // The runtime removed the last ClientSubscription of the socket. Nothing is
+            // awaited before the rebind, so the socket task has not run since.
+            drop(lease);
+
+            let rebound = spawn_udp_subscription_socket::<turmoil::net::UdpSocket>(
+                &mut state,
+                Ipv4Addr::UNSPECIFIED,
+                &events_tx,
+                service_id,
+                instance_id,
+                1,
+                PortSpec::Fixed(endpoint.port()),
+            )
+            .await;
+            assert!(
+                rebound.is_ok(),
+                "port {} still bound after the runtime removed its subscription: {:?}",
+                endpoint.port(),
+                rebound.err()
+            );
+            Ok(())
+        });
+        sim.run()
+    }
 }
