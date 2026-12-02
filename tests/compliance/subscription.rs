@@ -7,6 +7,7 @@
 use recentip::handle::ServiceEvent;
 use recentip::prelude::*;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1875,5 +1876,405 @@ fn tcp_connection_shared_across_services_concurrent_subscribe() {
     assert!(
         events2_vec.iter().all(|e| e == b"event_from_service2"),
         "Service 0x6666 should receive 'event_from_service2'"
+    );
+}
+
+/// Two concurrent UDP subscriptions to the *same* eventgroup must both
+/// receive events.
+///
+/// # Bug
+///
+/// The second subscription is issued while the first one still awaits its
+/// SubscribeAck. Because the service already has a subscription, it gets a
+/// different local endpoint (a dedicated socket, or another service's port).
+/// It was, however, only recorded as a non-first waiter in
+/// `pending_subscriptions`, so its SubscribeEventgroup was never sent. The
+/// server never learned the second endpoint, the first ACK resolved both
+/// waiters, and the second subscriber starved. With an infinite subscribe
+/// TTL there is no offer-triggered renewal to repair this.
+#[test_log::test]
+fn udp_concurrent_subscriptions_same_eventgroup_both_receive_events() {
+    covers!(feat_req_someipsd_576);
+
+    let sub1_received = Arc::new(AtomicUsize::new(0));
+    let sub2_received = Arc::new(AtomicUsize::new(0));
+    let sub1_clone = Arc::clone(&sub1_received);
+    let sub2_clone = Arc::clone(&sub2_received);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering = runtime
+            .offer(EVENT_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(EVENT_SERVICE_VERSION.0, EVENT_SERVICE_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        // Give the client time to subscribe twice before sending events.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+        let event_handle = offering
+            .event(EventId::new(0x8001).unwrap())
+            .eventgroup(eg1)
+            .create()
+            .await
+            .unwrap();
+
+        for i in 0..5u8 {
+            event_handle.notify(&[i]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Infinite subscribe TTL disables offer-triggered renewal, so a
+        // missing initial Subscribe is never repaired.
+        let runtime = crate::helpers::turmoil_builder("client")
+            .preferred_transport(recentip::Transport::Udp)
+            .subscribe_ttl(0xFF_FFFF)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy = tokio::time::timeout(Duration::from_secs(5), runtime.find(EVENT_SERVICE_ID))
+            .await
+            .expect("Discovery timeout")
+            .expect("Service available");
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+
+        let (sub1_result, sub2_result) = tokio::join!(proxy.subscribe(eg1), proxy.subscribe(eg1));
+        let mut sub1 = sub1_result.expect("First subscribe should succeed");
+        let mut sub2 = sub2_result.expect("Second subscribe should succeed");
+
+        let collect_sub1 = async move {
+            while tokio::time::timeout(Duration::from_secs(3), sub1.next())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                sub1_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let collect_sub2 = async move {
+            while tokio::time::timeout(Duration::from_secs(3), sub2.next())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                sub2_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        tokio::join!(collect_sub1, collect_sub2);
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let sub1_count = sub1_received.load(Ordering::SeqCst);
+    let sub2_count = sub2_received.load(Ordering::SeqCst);
+
+    assert!(
+        sub1_count >= 3,
+        "First subscriber should receive events, got {sub1_count}"
+    );
+    assert!(
+        sub2_count >= 3,
+        "Second subscriber to the same eventgroup should receive events, got {sub2_count}"
+    );
+}
+
+/// A second concurrent UDP subscription that reuses *another service's*
+/// dedicated subscription port must not cause that service's subscription to
+/// receive foreign events.
+///
+/// A port in `subscription_endpoint_usage` other than the RPC port belongs to a
+/// dedicated socket whose receive task forwards every datagram to the one
+/// subscription that spawned it. The reusing subscription is served by the
+/// shared RPC socket, so advertising the reused port in a SubscribeEventgroup
+/// would leak its service's events into the socket owner's subscription.
+#[test_log::test]
+fn udp_concurrent_subscription_reusing_other_service_port_does_not_leak_events() {
+    covers!(feat_req_someipsd_576);
+
+    const SERVICE_A: u16 = 0x1234;
+    const SERVICE_B: u16 = 0x5678;
+
+    let a2_events: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_events: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let a2_clone = Arc::clone(&a2_events);
+    let b_clone = Arc::clone(&b_events);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering_a = runtime
+            .offer(SERVICE_A, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let offering_b = runtime
+            .offer(SERVICE_B, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        // Give the client time to subscribe before sending events.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+        let eg2 = EventgroupId::new(0x0002).unwrap();
+        let a1 = offering_a
+            .event(EventId::new(0x8001).unwrap())
+            .eventgroup(eg1)
+            .create()
+            .await
+            .unwrap();
+        let a2 = offering_a
+            .event(EventId::new(0x8002).unwrap())
+            .eventgroup(eg2)
+            .create()
+            .await
+            .unwrap();
+        let b1 = offering_b
+            .event(EventId::new(0x8003).unwrap())
+            .eventgroup(eg1)
+            .create()
+            .await
+            .unwrap();
+
+        for i in 0..5u8 {
+            a1.notify(&[i]).await.unwrap();
+            a2.notify(&[i]).await.unwrap();
+            b1.notify(&[i]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let runtime = crate::helpers::turmoil_builder("client")
+            .preferred_transport(recentip::Transport::Udp)
+            .subscribe_ttl(0xFF_FFFF)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy_a = tokio::time::timeout(Duration::from_secs(5), runtime.find(SERVICE_A))
+            .await
+            .expect("Discovery timeout A")
+            .expect("Service A available");
+        let proxy_b = tokio::time::timeout(Duration::from_secs(5), runtime.find(SERVICE_B))
+            .await
+            .expect("Discovery timeout B")
+            .expect("Service B available");
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+        let eg2 = EventgroupId::new(0x0002).unwrap();
+
+        // A.eg1 takes the RPC port, A.eg2 gets a dedicated port D.
+        let _sub_a1 = proxy_a.subscribe(eg1).await.expect("A.eg1 subscribe");
+        let mut sub_a2 = proxy_a.subscribe(eg2).await.expect("A.eg2 subscribe");
+
+        // B's first subscription takes the RPC port; the concurrent second one
+        // reuses A's dedicated port D.
+        let (b1_result, b2_result) = tokio::join!(proxy_b.subscribe(eg1), proxy_b.subscribe(eg1));
+        let mut sub_b1 = b1_result.expect("First B subscribe should succeed");
+        let mut sub_b2 = b2_result.expect("Second B subscribe should succeed");
+
+        let b_clone2 = Arc::clone(&b_clone);
+        let collect_a2 = async move {
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(4), sub_a2.next())
+                .await
+                .ok()
+                .flatten()
+            {
+                a2_clone.lock().unwrap().push(event.event_id.value());
+            }
+        };
+        let collect_b1 = async move {
+            while tokio::time::timeout(Duration::from_secs(4), sub_b1.next())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {}
+        };
+        let collect_b2 = async move {
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(4), sub_b2.next())
+                .await
+                .ok()
+                .flatten()
+            {
+                b_clone2.lock().unwrap().push(event.event_id.value());
+            }
+        };
+
+        tokio::join!(collect_a2, collect_b1, collect_b2);
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let a2 = a2_events.lock().unwrap().clone();
+    let b2 = b_events.lock().unwrap().clone();
+
+    assert!(
+        a2.iter().all(|&id| id == 0x8002),
+        "A.eg2 must only receive its own events, got {a2:x?}"
+    );
+    assert!(a2.len() >= 3, "A.eg2 should receive events, got {a2:x?}");
+    assert!(
+        b2.iter().all(|&id| id == 0x8003) && b2.len() >= 3,
+        "Second B subscriber should receive B's events, got {b2:x?}"
+    );
+}
+
+/// A second concurrent UDP subscription that reuses the shared RPC port while
+/// the first one sits on a dedicated fixed-port socket must receive events.
+///
+/// The first subscription of the service binds a dedicated socket on a fixed
+/// port. The concurrent second subscription (any port) reuses the shared RPC
+/// endpoint, which this service does not use yet. Its Subscribe must be sent
+/// even though it is not the first waiter: the server otherwise only knows the
+/// fixed port, whose socket delivers solely to the first subscription.
+#[test_log::test]
+fn udp_concurrent_subscription_on_rpc_port_after_fixed_port_receives_events() {
+    covers!(feat_req_someipsd_576);
+
+    let sub1_received = Arc::new(AtomicUsize::new(0));
+    let sub2_received = Arc::new(AtomicUsize::new(0));
+    let sub1_clone = Arc::clone(&sub1_received);
+    let sub2_clone = Arc::clone(&sub2_received);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering = runtime
+            .offer(EVENT_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(EVENT_SERVICE_VERSION.0, EVENT_SERVICE_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        // Give the client time to subscribe twice before sending events.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+        let event_handle = offering
+            .event(EventId::new(0x8001).unwrap())
+            .eventgroup(eg1)
+            .create()
+            .await
+            .unwrap();
+
+        for i in 0..5u8 {
+            event_handle.notify(&[i]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Infinite subscribe TTL disables offer-triggered renewal, so a
+        // missing initial Subscribe is never repaired.
+        let runtime = crate::helpers::turmoil_builder("client")
+            .preferred_transport(recentip::Transport::Udp)
+            .subscribe_ttl(0xFF_FFFF)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let fixed_port_policy =
+            TransportPolicy::new(vec![TransportPreference::udp().with_port(49777)]);
+        let proxy1 = tokio::time::timeout(Duration::from_secs(5), runtime.find(EVENT_SERVICE_ID))
+            .await
+            .expect("Discovery timeout")
+            .expect("Service available")
+            .with_transport_policy(fixed_port_policy);
+        let proxy2 = tokio::time::timeout(Duration::from_secs(5), runtime.find(EVENT_SERVICE_ID))
+            .await
+            .expect("Discovery timeout")
+            .expect("Service available");
+
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+
+        let (sub1_result, sub2_result) = tokio::join!(proxy1.subscribe(eg1), proxy2.subscribe(eg1));
+        let mut sub1 = sub1_result.expect("First subscribe should succeed");
+        let mut sub2 = sub2_result.expect("Second subscribe should succeed");
+
+        let collect_sub1 = async move {
+            while tokio::time::timeout(Duration::from_secs(3), sub1.next())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                sub1_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let collect_sub2 = async move {
+            while tokio::time::timeout(Duration::from_secs(3), sub2.next())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                sub2_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        tokio::join!(collect_sub1, collect_sub2);
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let sub1_count = sub1_received.load(Ordering::SeqCst);
+    let sub2_count = sub2_received.load(Ordering::SeqCst);
+
+    assert!(
+        sub1_count >= 3,
+        "Fixed-port subscriber should receive events, got {sub1_count}"
+    );
+    assert!(
+        sub2_count >= 3,
+        "Subscriber on the shared RPC port should receive events, got {sub2_count}"
     );
 }
