@@ -1573,10 +1573,18 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
         }
     }
 
+    let mut expired_tcp_endpoints: Vec<SocketAddrV4> = Vec::new();
     for key in expired_discovered {
-        if state.discovered.remove(&key).is_some() {
+        if let Some((_, service)) = state.discovered.remove(&key) {
             // Also clear any cached subscriptions to this service since it's no longer available
             state.subscriptions.remove(&key);
+
+            if let OfferedEndpoints::TcpOnly(tcp) | OfferedEndpoints::Both { tcp, .. } =
+                service.offered_endpoints
+                && !expired_tcp_endpoints.contains(&tcp)
+            {
+                expired_tcp_endpoints.push(tcp);
+            }
 
             // Emit SD event to monitors
             actions.push(Action::EmitSdEvent {
@@ -1584,6 +1592,23 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
                     service_id: key.service_id,
                     instance_id: key.instance_id,
                 },
+            });
+        }
+    }
+
+    // feat_req_someip_679: close the client TCP connection once all services using it
+    // timed out. The pooled connection is shared by every service offered on the same
+    // endpoint (feat_req_someip_644), so keep it while any discovered service still uses it.
+    for tcp_endpoint in expired_tcp_endpoints {
+        if !is_tcp_endpoint_in_use(state, tcp_endpoint) {
+            tracing::debug!(
+                "Queuing TCP cleanup for {} (all services using it timed out)",
+                tcp_endpoint
+            );
+            actions.push(Action::ResetPeerTcpConnections {
+                peer: *tcp_endpoint.ip(),
+                server_ports: Vec::new(), // We're the client, not the server
+                client_endpoints: vec![tcp_endpoint],
             });
         }
     }
