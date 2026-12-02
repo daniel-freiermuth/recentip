@@ -23,4 +23,6 @@ pub mod state;
 
 // Re-export commonly used types for internal use
 pub use command::SdEvent;
-pub use command::{Command, ServiceAvailability, ServiceRequest, UnsubscribeEventgroup};
+pub use command::{
+    Command, SequencedTeardown, ServiceAvailability, ServiceRequest, TeardownCommand,
+};

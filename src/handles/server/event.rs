@@ -89,16 +89,14 @@ impl EventBuilder {
         // Register the event with the runtime to validate uniqueness
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.inner
-            .cmd_tx
-            .send(crate::runtime::Command::RegisterEvent {
+            .send_command(crate::runtime::Command::RegisterEvent {
                 service_id: self.service_id,
                 instance_id: self.instance_id,
                 major_version: self.major_version,
                 event_id: self.event_id.value(),
                 response: tx,
             })
-            .await
-            .map_err(|_| Error::RuntimeShutdown)?;
+            .await?;
 
         // Wait for registration result
         rx.await.map_err(|_| Error::RuntimeShutdown)??;
@@ -151,8 +149,7 @@ impl EventHandle {
     /// Returns [`Error::RuntimeShutdown`] if the runtime has been dropped.
     pub async fn notify(&self, payload: &[u8]) -> Result<()> {
         self.inner
-            .cmd_tx
-            .send(Command::Notify {
+            .send_command(Command::Notify {
                 service_id: self.service_id,
                 instance_id: self.instance_id,
                 major_version: self.major_version,
@@ -164,8 +161,7 @@ impl EventHandle {
                 event_id: self.event_id.value(),
                 payload: bytes::Bytes::copy_from_slice(payload),
             })
-            .await
-            .map_err(|_| Error::RuntimeShutdown)?;
+            .await?;
         Ok(())
     }
 
