@@ -604,16 +604,19 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             endpoints,
             sd_endpoint,
         } => {
-            // Find all matching find requests and notify them
-            for (req_key, request) in &state.find_requests {
-                if req_key.matches(found_key) {
-                    let _ = request.notify.try_send(ServiceAvailability::Available {
-                        key: found_key,
-                        offered_endpoints: endpoints.clone(),
-                        sd_endpoint,
-                    });
+            // Notify all matching find requests and stop them: no further FindService
+            // is sent once the corresponding OfferService arrived (feat_req_someipsd_867)
+            state.find_requests.retain(|req_key, request| {
+                if !req_key.matches(found_key) {
+                    return true;
                 }
-            }
+                let _ = request.notify.try_send(ServiceAvailability::Available {
+                    key: found_key,
+                    offered_endpoints: endpoints.clone(),
+                    sd_endpoint,
+                });
+                false
+            });
         }
         Action::SendClientMessage {
             data,

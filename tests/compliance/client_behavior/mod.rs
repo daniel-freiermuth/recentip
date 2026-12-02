@@ -8,11 +8,13 @@
 //! - Raw sockets: Simulate servers sending offers and ACKs
 //!
 //! # Modules
+//! - `find_phase` - Stopping FindService once the OfferService was received
 //! - `offer_filter` - Filtering of malformed/invalid OfferService entries
 //! - `subscribe_format` - Subscribe message format verification
 //! - `subscribe_nack` - Subscribe NACK handling
 //! - `rpc_port` - SD vs RPC port separation, TCP connection timing
 
+pub mod find_phase;
 pub mod helpers;
 pub mod offer_filter;
 pub mod rpc_port;
