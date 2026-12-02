@@ -345,14 +345,12 @@ fn complete_udp_subscription(
     has_dedicated_socket: bool,
     sd_endpoint: SocketAddrV4,
 ) {
-    // Whether this subscription newly brings the service onto the shared RPC
-    // endpoint; checked before recording it.
-    let rpc_port = state.client_rpc_endpoint.port();
-    let rpc_endpoint_new_for_service = endpoint.port() == rpc_port
-        && !state.subscriptions.get(&key).is_some_and(|subs| {
-            subs.iter()
-                .any(|sub| sub.transport == Transport::Udp && sub.local_endpoint.port() == rpc_port)
-        });
+    // `handle_subscribe_udp` assigns the shared RPC endpoint only to a service
+    // that does not use it yet: as its first subscription, or through
+    // `find_reusable_subscription_endpoint` / `find_existing_port_for_spec`,
+    // which skip ports the service is registered on. So an RPC endpoint here is
+    // new to the server for this service.
+    let rpc_endpoint_new_for_service = endpoint.port() == state.client_rpc_endpoint.port();
 
     let first_waiter_eventgroups = state.record_subscription_state(
         key,
