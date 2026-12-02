@@ -666,8 +666,8 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             // Server messages use the service's method transport (UDP or TCP)
             if let Some(offered) = state.offered.get(&service_key) {
                 let method_transport = match transport {
-                    crate::config::Transport::Tcp => offered.tcp_transport.as_ref(),
-                    crate::config::Transport::Udp => offered.udp_transport.as_ref(),
+                    crate::config::Transport::Tcp => offered.tcp.as_ref().map(|t| &t.sender),
+                    crate::config::Transport::Udp => offered.udp.as_ref().map(|u| &u.sender),
                 };
                 if let Some(method_transport) = method_transport {
                     if let Err(e) = method_transport.send(data, target).await {
@@ -724,10 +724,10 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             // For each offered service with a TCP server, tell it to close specific connections
             if !server_ports.is_empty() {
                 for offered in state.offered.values() {
-                    if let Some(ref close_tx) = offered.tcp_close_peer_tx {
+                    if let Some(tcp) = &offered.tcp {
                         // Non-blocking send - channel might be full or closed
                         // Send (peer_ip, server_ports) tuple
-                        let _ = close_tx.try_send((peer, server_ports.clone()));
+                        let _ = tcp.close_peer_tx.try_send((peer, server_ports.clone()));
                     }
                 }
             }
@@ -1649,7 +1649,7 @@ async fn send_stop_offers<U: UdpSocket>(
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::runtime::state::{OfferedService, RpcTransportSender};
+    use crate::runtime::state::{OfferedService, RpcTransportSender, TcpRpc, UdpRpc};
     use crate::wire::{L4Protocol, SdOption};
 
     const TARGET_A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 10), 30490);
@@ -2075,11 +2075,15 @@ mod tests {
                     minor_version: 0,
                     requests_tx: requests_tx.clone(),
                     last_offer: tokio::time::Instant::now(),
-                    udp_endpoint: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10_000 + service_id)),
-                    udp_transport: None,
-                    tcp_endpoint: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_000 + service_id)),
-                    tcp_transport: None,
-                    tcp_close_peer_tx: None,
+                    udp: Some(UdpRpc {
+                        endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10_000 + service_id),
+                        sender: RpcTransportSender::Udp(mpsc::channel(1).0),
+                    }),
+                    tcp: Some(TcpRpc {
+                        endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_000 + service_id),
+                        sender: RpcTransportSender::Tcp(mpsc::channel(1).0),
+                        close_peer_tx: mpsc::channel(1).0,
+                    }),
                     method_config: crate::config::MethodConfig::default(),
                     is_announcing: true,
                 },
@@ -2156,11 +2160,11 @@ mod tests {
                 minor_version: 0,
                 requests_tx,
                 last_offer: tokio::time::Instant::now(),
-                udp_endpoint: Some(endpoint),
-                udp_transport: Some(RpcTransportSender::Udp(send_tx)),
-                tcp_endpoint: None,
-                tcp_transport: None,
-                tcp_close_peer_tx: None,
+                udp: Some(UdpRpc {
+                    endpoint,
+                    sender: RpcTransportSender::Udp(send_tx),
+                }),
+                tcp: None,
                 method_config: crate::config::MethodConfig::default(),
                 is_announcing: true,
             },

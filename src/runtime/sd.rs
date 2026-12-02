@@ -516,11 +516,13 @@ pub fn handle_subscribe_request(
         // Check transport compatibility per feat_req_someipsd_1144
         // Server offers UDP and/or TCP. Client requests UDP and/or TCP endpoint.
         let Some((client_endpoint, transport)) = offered
-            .udp_endpoint
+            .udp
+            .as_ref()
             .and_then(|_| client_udp_endpoint.map(|ep| (ep, crate::config::Transport::Udp)))
             .or_else(|| {
                 offered
-                    .tcp_endpoint
+                    .tcp
+                    .as_ref()
                     .and_then(|_| client_tcp_endpoint.map(|ep| (ep, crate::config::Transport::Tcp)))
             })
         else {
@@ -532,8 +534,8 @@ pub fn handle_subscribe_request(
                 entry.instance_id,
                 entry.eventgroup_id,
                 from,
-                offered.udp_endpoint.is_some(),
-                offered.tcp_endpoint.is_some(),
+                offered.udp.is_some(),
+                offered.tcp.is_some(),
                 client_udp_endpoint.is_some(),
                 client_tcp_endpoint.is_some()
             );
@@ -710,11 +712,13 @@ pub fn handle_unsubscribe_request(
         }
 
         let Some((client_endpoint, transport)) = offered
-            .udp_endpoint
+            .udp
+            .as_ref()
             .and_then(|_| client_udp_endpoint.map(|ep| (ep, crate::config::Transport::Udp)))
             .or_else(|| {
                 offered
-                    .tcp_endpoint
+                    .tcp
+                    .as_ref()
                     .and_then(|_| client_tcp_endpoint.map(|ep| (ep, crate::config::Transport::Tcp)))
             })
         else {
@@ -726,8 +730,8 @@ pub fn handle_unsubscribe_request(
                 entry.instance_id,
                 entry.eventgroup_id,
                 from,
-                offered.udp_endpoint.is_some(),
-                offered.tcp_endpoint.is_some(),
+                offered.udp.is_some(),
+                offered.tcp.is_some(),
                 client_udp_endpoint.is_some(),
                 client_tcp_endpoint.is_some()
             );
@@ -913,20 +917,20 @@ pub fn build_offer_message(
     let mut option_indices = Vec::new();
 
     // Add UDP endpoint option if present
-    if let Some(ep) = offered.udp_endpoint {
+    if let Some(udp) = &offered.udp {
         let opt_idx = msg.add_option(SdOption::Ipv4Endpoint {
             addr: unicast_ip,
-            port: ep.port(),
+            port: udp.endpoint.port(),
             protocol: L4Protocol::Udp,
         });
         option_indices.push(opt_idx);
     }
 
     // Add TCP endpoint option if present
-    if let Some(ep) = offered.tcp_endpoint {
+    if let Some(tcp) = &offered.tcp {
         let opt_idx = msg.add_option(SdOption::Ipv4Endpoint {
             addr: unicast_ip,
-            port: ep.port(),
+            port: tcp.endpoint.port(),
             protocol: L4Protocol::Tcp,
         });
         option_indices.push(opt_idx);
