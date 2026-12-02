@@ -2357,6 +2357,171 @@ fn test_discovered_services() {
     sim.run().unwrap();
 }
 
+/// `SomeIp::shutdown()` must release the client RPC socket. A process that
+/// restarts its runtime would otherwise leak one UDP socket (and the task
+/// serving it) per lifecycle. The client does not expose its RPC endpoint, so
+/// the server records it from the incoming call.
+#[test_log::test]
+fn test_shutdown_releases_client_rpc_socket() {
+    let mut sim = turmoil::Builder::new().build();
+
+    let client_rpc_addr: Arc<Mutex<Option<SocketAddrV4>>> = Arc::new(Mutex::new(None));
+    let recorded = Arc::clone(&client_rpc_addr);
+
+    sim.host("server", move || {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            let runtime = crate::helpers::start_turmoil_runtime("server").await;
+            let mut offering = runtime
+                .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+                .udp()
+                .start()
+                .await
+                .unwrap();
+
+            while let Some(event) = offering.next().await {
+                if let ServiceEvent::Call {
+                    client, responder, ..
+                } = event
+                {
+                    *recorded.lock().unwrap() = Some(client.address);
+                    responder.reply(b"pong").unwrap();
+                }
+            }
+            Ok(())
+        }
+    });
+
+    sim.client("client", async move {
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let proxy = runtime.find(TEST_SERVICE_ID).await.unwrap();
+        let response = proxy
+            .call(MethodId::new(0x0001).unwrap(), b"ping")
+            .await
+            .unwrap();
+        assert_eq!(&*response.payload, b"pong");
+        drop(proxy);
+
+        let recorded_addr = *client_rpc_addr.lock().unwrap();
+        let rpc_addr = recorded_addr.expect("server should have recorded the caller address");
+
+        runtime.shutdown().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // turmoil only binds the wildcard address; the port is what conflicts.
+        let rebind_addr = SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, rpc_addr.port());
+        let rebind = turmoil::net::UdpSocket::bind(rebind_addr).await;
+        assert!(
+            rebind.is_ok(),
+            "client RPC socket {rpc_addr} still bound after shutdown: {:?}",
+            rebind.err()
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// Fire-and-forget calls queued before `shutdown()` must still reach the wire,
+/// even while datagrams keep arriving on the client RPC socket. The runtime is
+/// gone by then, so forwarding those datagrams fails; that must not end the
+/// socket task before it has sent everything still queued for it.
+#[test_log::test]
+fn test_shutdown_sends_queued_fire_and_forget_under_inbound_traffic() {
+    const MESSAGES: usize = 20;
+
+    let mut sim = turmoil::Builder::new().build();
+
+    let client_rpc_addr: Arc<Mutex<Option<SocketAddrV4>>> = Arc::new(Mutex::new(None));
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let recorded = Arc::clone(&client_rpc_addr);
+    let counter = Arc::clone(&received);
+    sim.host("server", move || {
+        let recorded = Arc::clone(&recorded);
+        let counter = Arc::clone(&counter);
+        async move {
+            let runtime = crate::helpers::start_turmoil_runtime("server").await;
+            let mut offering = runtime
+                .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+                .udp()
+                .start()
+                .await
+                .unwrap();
+
+            while let Some(event) = offering.next().await {
+                match event {
+                    ServiceEvent::Call {
+                        client, responder, ..
+                    } => {
+                        *recorded.lock().unwrap() = Some(client.address);
+                        responder.reply(b"pong").unwrap();
+                    }
+                    ServiceEvent::FireForget { .. } => {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    });
+
+    // Keeps datagrams arriving on the client RPC socket through shutdown.
+    let target = Arc::clone(&client_rpc_addr);
+    sim.host("flooder", move || {
+        let target = Arc::clone(&target);
+        async move {
+            let socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
+            loop {
+                let addr = *target.lock().unwrap();
+                if let Some(addr) = addr {
+                    for _ in 0..50 {
+                        socket.send_to(&[0u8; 16], addr).await?;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+
+    let delivered = Arc::clone(&received);
+    sim.client("client", async move {
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let proxy = runtime.find(TEST_SERVICE_ID).await.unwrap();
+        let response = proxy
+            .call(MethodId::new(0x0001).unwrap(), b"ping")
+            .await
+            .unwrap();
+        assert_eq!(&*response.payload, b"pong");
+        // Let the inbound flood start.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        for _ in 0..MESSAGES {
+            proxy
+                .fire_and_forget(MethodId::new(0x0002).unwrap(), b"fnf")
+                .await
+                .unwrap();
+        }
+        drop(proxy);
+        runtime.shutdown().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let count = delivered.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            count, MESSAGES,
+            "fire-and-forget calls accepted before shutdown were lost"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 /// A TTL of 0 means "stop" on the wire (StopOffer / StopSubscribe), and a
 /// cyclic offer delay of 0 floods the SD multicast group. The builder must
 /// reject these values instead of starting a runtime that can never be

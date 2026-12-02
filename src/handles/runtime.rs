@@ -235,7 +235,10 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
                                     continue;
                                 };
                                 let data = received.to_vec();
-                                // Forward to runtime task for processing
+                                // Forward to runtime task for processing. A failed send (runtime
+                                // gone) must not end the task: requests still queued in
+                                // client_method_send_rx would be lost. The recv() arm below exits
+                                // once that queue is drained and closed.
                                 let _ = client_method_tx_clone.send(RpcMessage {
                                     local_port: client_method_addr.port(),
                                     data: data.into(),
@@ -248,8 +251,13 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
                         }
                     }
 
-                    // Send outgoing method requests
-                    Some(send_msg) = client_method_send_rx.recv() => {
+                    // Send outgoing method requests - exit when channel closes
+                    msg = client_method_send_rx.recv() => {
+                        let Some(send_msg) = msg else {
+                            // Runtime task dropped its sender (shutdown or runtime dropped) - exit
+                            tracing::debug!("Client RPC socket task shutting down - sender dropped");
+                            break;
+                        };
                         if let Err(e) = client_method_socket.send_to(&send_msg.data, send_msg.to).await {
                             tracing::error!("Error sending on client RPC socket: {}", e);
                         }
