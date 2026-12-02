@@ -56,7 +56,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use bytes::Bytes;
 use tokio::time::Instant;
 
-use super::command::ServiceAvailability;
+use super::command::ServiceFound;
 use super::sd::{
     Action, build_find_message, build_subscribe_message_multi, build_unsubscribe_message,
 };
@@ -400,7 +400,7 @@ pub fn handle_find(
     service_id: crate::ServiceId,
     instance_id: crate::InstanceId,
     major_version: crate::MajorVersion,
-    notify: tokio::sync::mpsc::Sender<ServiceAvailability>,
+    notify: tokio::sync::mpsc::Sender<ServiceFound>,
     state: &mut RuntimeState,
     actions: &mut Vec<Action>,
 ) {
@@ -414,7 +414,7 @@ pub fn handle_find(
         .find(|entry| entry.key().matches(search_key));
 
     if let Some(discovered_service) = found {
-        let _ = notify.try_send(ServiceAvailability::Available {
+        let _ = notify.try_send(ServiceFound {
             key: *discovered_service.key(),
             offered_endpoints: discovered_service.value().offered_endpoints.clone(),
             sd_endpoint: discovered_service.value().sd_endpoint,

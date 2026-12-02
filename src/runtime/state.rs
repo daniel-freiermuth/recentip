@@ -397,7 +397,7 @@ impl DiscoveredService {
 
 /// Tracked find request
 pub struct FindRequest {
-    pub(crate) notify: mpsc::Sender<super::command::ServiceAvailability>,
+    pub(crate) notify: mpsc::Sender<super::command::ServiceFound>,
     pub(crate) repetitions_left: u32,
     pub(crate) last_find: Instant,
 }
