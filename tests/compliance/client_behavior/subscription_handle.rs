@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -669,4 +670,128 @@ fn test_two_subscribers_get_events() {
     });
 
     sim.run().unwrap();
+}
+
+/// `drop(subscription); runtime.shutdown().await` back to back must still send the
+/// StopSubscribeEventgroup (TTL=0) promised by `Subscription`'s drop contract.
+///
+/// The drop queues the StopSubscribe for unicast SD clustering; shutdown runs before
+/// the clustering deadline fires and must flush that queue instead of discarding it.
+#[test_log::test]
+fn test_subscribe_drop_then_shutdown_sends_stop_subscribe() {
+    // (eventgroup_id, ttl) of every SubscribeEventgroup entry the wire server receives
+    let subscribe_entries: Arc<Mutex<Vec<(u16, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    let subscribe_entries_server = Arc::clone(&subscribe_entries);
+    sim.host("wire_server", move || {
+        let subscribe_entries = Arc::clone(&subscribe_entries_server);
+        async move {
+            let my_ip: std::net::Ipv4Addr =
+                turmoil::lookup("wire_server").to_string().parse().unwrap();
+
+            let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+            sd_socket
+                .join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+            let sd_multicast: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+            let mut buf = [0u8; 1500];
+            let mut last_offer = tokio::time::Instant::now() - Duration::from_secs(10);
+            let mut next_multicast_session_id = 1;
+            let mut next_unicast_session_id = 1;
+            loop {
+                if last_offer.elapsed() >= Duration::from_millis(500) {
+                    let offer = build_sd_offer_with_session(
+                        TEST_SERVICE_ID,
+                        0x0001,
+                        1,
+                        0,
+                        my_ip,
+                        30509,
+                        10,
+                        next_multicast_session_id,
+                        true,  // reboot_flag
+                        false, // unicast_flag (multicast)
+                    );
+                    next_multicast_session_id += 1;
+                    sd_socket.send_to(&offer, sd_multicast).await?;
+                    last_offer = tokio::time::Instant::now();
+                }
+                let Ok(Ok((len, from))) =
+                    tokio::time::timeout(Duration::from_millis(100), sd_socket.recv_from(&mut buf))
+                        .await
+                else {
+                    continue;
+                };
+                let Some((_header, sd_msg)) = parse_sd_message(&buf[..len]) else {
+                    continue;
+                };
+                for entry in &sd_msg.entries {
+                    // SubscribeEventgroup = 0x06; TTL=0 is StopSubscribeEventgroup
+                    if entry.entry_type as u8 != 0x06 || entry.service_id != TEST_SERVICE_ID {
+                        continue;
+                    }
+                    subscribe_entries
+                        .lock()
+                        .unwrap()
+                        .push((entry.eventgroup_id, entry.ttl));
+                    if entry.ttl > 0 {
+                        let ack = build_sd_subscribe_ack_with_session(
+                            entry.service_id,
+                            entry.instance_id,
+                            entry.major_version,
+                            entry.eventgroup_id,
+                            entry.ttl,
+                            next_unicast_session_id,
+                        );
+                        next_unicast_session_id += 1;
+                        sd_socket.send_to(&ack, from).await?;
+                    }
+                }
+            }
+        }
+    });
+
+    sim.client("client", async move {
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let service = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("Discovery timeout")
+        .expect("Service available");
+
+        let subscription = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.subscribe(EventgroupId::new(1).unwrap()),
+        )
+        .await
+        .expect("Subscribe timeout")
+        .expect("Subscribe should succeed");
+
+        drop(subscription);
+        runtime.shutdown().await;
+
+        // Give the wire server time to receive anything the client sent before exiting
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let entries = subscribe_entries.lock().unwrap();
+    assert!(
+        entries.contains(&(1, 0)),
+        "Server must receive StopSubscribeEventgroup (TTL=0) for eventgroup 1 \
+         when the subscription is dropped right before shutdown; received (eventgroup, ttl): {:?}",
+        *entries
+    );
 }

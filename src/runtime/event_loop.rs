@@ -318,6 +318,11 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
                 match cmd {
                     Some(Command::Shutdown) | None => {
                         tracing::info!("SomeIp shutting down, draining {} pending responses", pending_responses.len());
+                        // Send unicast SD still waiting for its clustering deadline
+                        // (StopSubscribes from dropped subscriptions, ACK/NACKs, find-triggered offers)
+                        for action in state.flush_pending_unicast_sd() {
+                            execute_action(&sd_multicast_socket, sd_unicast_socket.as_ref(), &config, &mut state, action, &mut pending_responses, &tcp_pool).await;
+                        }
                         // Send StopOffer for all offered services
                         send_stop_offers(&sd_multicast_socket, &config, &mut state).await;
 
