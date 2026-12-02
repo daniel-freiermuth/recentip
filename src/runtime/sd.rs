@@ -991,7 +991,7 @@ pub fn build_offer_message(
     msg.add_entry(SdEntry::offer_service(
         key.service_id,
         key.instance_id,
-        offered.major_version,
+        key.major_version,
         offered.minor_version,
         ttl,
         first_opt_idx,
@@ -1010,7 +1010,7 @@ pub fn build_stop_offer_message(
     msg.add_entry(SdEntry::stop_offer_service(
         key.service_id,
         key.instance_id,
-        offered.major_version,
+        key.major_version,
         offered.minor_version,
     ));
     msg
