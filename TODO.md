@@ -101,6 +101,7 @@ Items not yet scheduled:
 - `handle_unsubscribe`: `port_still_in_use` compares ports across transports; a UDP sub and a TCP sub of the same service on the same port number keep the UDP endpoint registration alive after the UDP sub is dropped. Filter by transport.
 - `send_stop_offers` (`src/runtime/event_loop.rs`) puts one StopOffer entry per offered service into a single SD message without going through `cluster_sd_actions`: 12 + 16 * N bytes exceeds the 1400-byte UDP payload limit at N = 87 services. Split it like `cluster_sd_actions` does (which now honours the limit); `execute_action` also sends SD messages without a size check
 - Back-to-back multicast SD datagrams (a clustered burst split at the 1400-byte payload limit) that arrive reordered trigger "session regression with reboot flag" reboot detection on the receiver (`src/runtime/state.rs` `check_and_update`), which expires the sender's services. Seen in turmoil with random latency (`monitor_sd_survives_full_channel` now pins latency to 0); decide whether to tolerate small regressions within a short window
+- SD timing domain types: `SomeIpBuilder`/`RuntimeConfig` still carry TTLs as `u32` seconds and `cyclic_offer_delay` as `u64` ms (validated in `validate_sd_timing`, `src/builder.rs`). Introduce a 24-bit `SdTtl` newtype (fallible ctor, `SdTtl::INFINITE`) / `Duration`, and type `wire::SdEntry::ttl` (currently public `u32`, masked to 24 bits in `serialize`)
 - Sort out hardcoded timings
   - Set turmoils max_message_latency for all tests
   - Offer distance timing
