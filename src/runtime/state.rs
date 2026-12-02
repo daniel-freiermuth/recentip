@@ -406,6 +406,18 @@ pub struct DedicatedSubscriptionSocket {
     pub(crate) events_tx: mpsc::WeakSender<crate::Event>,
 }
 
+impl DedicatedSubscriptionSocket {
+    /// Whether the socket still delivers events: its task runs and its `Subscription`
+    /// (the receiver of `events_tx`) is alive.
+    pub(crate) fn is_open(&self) -> bool {
+        !self.task.is_finished()
+            && self
+                .events_tx
+                .upgrade()
+                .is_some_and(|events_tx| !events_tx.is_closed())
+    }
+}
+
 /// Task of a server-side UDP RPC socket.
 ///
 /// The task owns the socket, so its port stays bound until the task has ended. It ends
@@ -867,6 +879,77 @@ impl RuntimeState {
                 self.subscription_endpoint_usage.remove(&port);
             }
         }
+    }
+
+    /// Stop waiting for the ACK of `subscription_id` for `eventgroup_id`.
+    ///
+    /// Removes its [`PendingSubscription`] (and its multi-eventgroup tracking), so a
+    /// later subscription of the same eventgroup becomes first waiter and sends its
+    /// own Subscribe instead of relying on the ACK of a Subscribe that a following
+    /// StopSubscribe has already cancelled on the server.
+    pub(crate) fn forget_pending_subscription(
+        &mut self,
+        key: ServiceKey,
+        subscription_id: u64,
+        eventgroup_id: u16,
+    ) {
+        let pending_key = PendingSubscriptionKey {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major_version: key.major_version,
+            eventgroup_id,
+        };
+        if let Some(pending_list) = self.pending_subscriptions.get_mut(&pending_key) {
+            pending_list.retain(|pending| pending.subscription_id != subscription_id);
+            if pending_list.is_empty() {
+                self.pending_subscriptions.remove(&pending_key);
+            }
+        }
+        self.multi_eventgroup_subscriptions
+            .remove(&MultiEventgroupSubscriptionKey {
+                service_id: key.service_id,
+                instance_id: key.instance_id,
+                major_version: key.major_version,
+                subscription_id,
+            });
+    }
+
+    /// Forget subscription endpoints whose dedicated UDP socket has closed.
+    ///
+    /// A dedicated socket closes with its `Subscription`, but only
+    /// `handle_unsubscribe` unregisters ports: a NACK, StopOffer, peer reboot or TTL
+    /// expiry removes the subscription state without it. Reusing such a port would
+    /// advertise an endpoint nothing listens on, so drop it before any endpoint
+    /// selection. The shared client RPC endpoint is always bound.
+    ///
+    /// A port still referenced by a UDP [`ClientSubscription`] is kept even if its
+    /// socket closed: the server still sends that subscription's events there, so a
+    /// fresh socket bound on it would receive another service's events. Callers
+    /// unsubscribe abandoned subscriptions first (see `handle_subscribe_udp`).
+    ///
+    /// Every path that removes subscription state without `handle_unsubscribe` must
+    /// leave a server that no longer sends to the port: a peer reboot leaves it no
+    /// subscription, nor does the NACKed eventgroup, after StopOffer it deleted them
+    /// (`feat_req_someipsd_830`), and the client sends StopSubscribe for the other
+    /// eventgroups of a NACKed multi-eventgroup subscription and on offer TTL expiry
+    /// (`stop_removed_udp_subscriptions`).
+    pub(crate) fn prune_closed_subscription_endpoints(&mut self) {
+        let rpc_port = self.client_rpc_endpoint.port();
+        let subscribed_ports: HashSet<u16> = self
+            .subscriptions
+            .values()
+            .flatten()
+            .filter(|sub| sub.transport == Transport::Udp)
+            .map(|sub| sub.local_endpoint.port())
+            .collect();
+        let sockets = &self.dedicated_subscription_sockets;
+        self.subscription_endpoint_usage.retain(|port, _| {
+            *port == rpc_port
+                || subscribed_ports.contains(port)
+                || sockets
+                    .get(port)
+                    .is_some_and(DedicatedSubscriptionSocket::is_open)
+        });
     }
 
     /// Record client subscription state and track pending subscriptions.

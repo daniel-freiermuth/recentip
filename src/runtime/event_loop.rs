@@ -1523,9 +1523,17 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
     }
 
     for key in expired_discovered {
-        if state.discovered.remove(&key).is_some() {
-            // Also clear any cached subscriptions to this service since it's no longer available
-            state.subscriptions.remove(&key);
+        if let Some((_, service)) = state.discovered.remove(&key) {
+            // Also clear any cached subscriptions to this service since it's no longer
+            // available, telling the server (which may still run) to stop sending.
+            if let Some(subscriptions) = state.subscriptions.remove(&key) {
+                client::stop_removed_udp_subscriptions(
+                    state,
+                    key,
+                    &subscriptions,
+                    service.sd_endpoint,
+                );
+            }
 
             // Emit SD event to monitors
             actions.push(Action::EmitSdEvent {
