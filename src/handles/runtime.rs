@@ -36,7 +36,8 @@ use crate::net::{TcpListener, TcpStream, UdpSocket};
 use crate::runtime::{
     Command,
     event_loop::runtime_task,
-    state::{RpcMessage, RpcSendMessage, RuntimeState},
+    server,
+    state::{RpcMessage, RuntimeState},
 };
 use crate::tcp::{ClientTcpMessage, ServerTcpMessage, TcpCleanupRequest, TcpConnectionPool};
 use crate::{InstanceId, SdEvent, ServiceId};
@@ -213,50 +214,13 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
             config.tcp_keepalive_client.clone(),
         );
 
-        // Create dedicated client RPC socket (ephemeral port)
+        // Create dedicated client RPC socket (ephemeral port) and spawn its task
+        // (receives responses to our requests, sends outgoing requests).
         // Per feat_req_someip_676: Port 30490 is only for SD, not for RPC
         // Clients need their own socket for sending RPC requests, separate from SD
         let client_method_socket = U::bind(SocketAddrV4::new(config.sd_unicast.get(), 0)).await?;
-        let client_method_addr = client_method_socket.local_addr()?;
-
-        // Spawn task to handle client RPC socket (receives responses to our requests)
-        let (client_method_send_tx, mut client_method_send_rx) =
-            mpsc::channel::<RpcSendMessage>(100);
-        let client_method_tx_clone = method_tx.clone();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 65535];
-            loop {
-                tokio::select! {
-                    // Receive incoming method responses
-                    result = client_method_socket.recv_from(&mut buf) => {
-                        match result {
-                            Ok((len, from)) => {
-                                let Some(received) = buf.get(..len) else {
-                                    continue;
-                                };
-                                let data = received.to_vec();
-                                // Forward to runtime task for processing
-                                let _ = client_method_tx_clone.send(RpcMessage {
-                                    local_port: client_method_addr.port(),
-                                    data: data.into(),
-                                    from,
-                                }).await;
-                            }
-                            Err(e) => {
-                                tracing::error!("Error receiving on client method socket: {}", e);
-                            }
-                        }
-                    }
-
-                    // Send outgoing method requests
-                    Some(send_msg) = client_method_send_rx.recv() => {
-                        if let Err(e) = client_method_socket.send_to(&send_msg.data, send_msg.to).await {
-                            tracing::error!("Error sending on client RPC socket: {}", e);
-                        }
-                    }
-                }
-            }
-        });
+        let (client_method_addr, client_method_send_tx) =
+            server::spawn_rpc_socket_task(client_method_socket, method_tx.clone())?;
 
         // Spawn the runtime task
         let state = RuntimeState::new(

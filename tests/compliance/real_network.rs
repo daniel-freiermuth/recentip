@@ -211,6 +211,77 @@ async fn udp_request_response_real_network() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// After `SomeIp::shutdown`, the client RPC socket (ephemeral port used for
+/// outgoing method calls) must be released so the port can be bound again.
+#[tokio::test]
+async fn udp_client_rpc_socket_released_after_shutdown() {
+    let server_runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .start()
+        .await
+        .expect("Server runtime");
+
+    let mut offering = server_runtime
+        .offer(ECHO_SERVICE_ID, InstanceId::Id(0x0002))
+        .version(ECHO_SERVICE_VERSION.0, ECHO_SERVICE_VERSION.1)
+        .udp()
+        .start()
+        .await
+        .expect("Offer service");
+
+    let client_runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .start()
+        .await
+        .expect("Client runtime");
+
+    // Server records the source address of the call: the client RPC socket.
+    let server_task = tokio::spawn(async move {
+        if let Some(ServiceEvent::Call {
+            responder, client, ..
+        }) = offering.next().await
+        {
+            responder.reply(b"ok").expect("Reply");
+            return Some(client.address);
+        }
+        None
+    });
+
+    let proxy = client_runtime
+        .find(ECHO_SERVICE_ID)
+        .instance(InstanceId::Id(0x0002));
+    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
+        .await
+        .expect("Discovery timeout")
+        .expect("Service available");
+
+    let method_id = MethodId::new(0x0001).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"hi"))
+        .await
+        .expect("Call timeout")
+        .expect("Call success");
+
+    let client_rpc_addr = server_task
+        .await
+        .expect("Server task")
+        .expect("Server received call");
+    drop(proxy);
+
+    client_runtime.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Exclusive bind (no reuse options) fails with EADDRINUSE if the client
+    // RPC socket task leaked and still owns the port.
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket
+        .bind(&SocketAddr::from(client_rpc_addr).into())
+        .unwrap_or_else(|e| panic!("client RPC port {client_rpc_addr} still bound: {e}"));
+
+    server_runtime.shutdown().await;
+}
+
 /// Test UDP service discovery on real network
 #[tokio::test]
 async fn udp_service_discovery_real_network() {
