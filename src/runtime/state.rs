@@ -338,7 +338,6 @@ pub struct TcpRpc {
 
 /// Tracked offered service (our offerings)
 pub struct OfferedService {
-    pub(crate) major_version: u8,
     pub(crate) minor_version: u32,
     pub(crate) requests_tx: mpsc::Sender<ServiceRequest>,
     pub(crate) last_offer: Instant,

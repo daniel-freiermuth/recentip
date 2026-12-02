@@ -1453,7 +1453,7 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
             now,
             key.service_id,
             key.instance_id,
-            offered.major_version,
+            key.major_version,
             elapsed.as_millis(),
             offer_interval.as_millis()
         );
@@ -1465,7 +1465,7 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
                 now,
                 key.service_id,
                 key.instance_id,
-                offered.major_version
+                key.major_version
             );
 
             let msg = build_offer_message(
@@ -1631,7 +1631,7 @@ async fn send_stop_offers<U: UdpSocket>(
         msg.add_entry(SdEntry::stop_offer_service(
             key.service_id,
             key.instance_id,
-            offered.major_version,
+            key.major_version,
             offered.minor_version,
         ));
     }
@@ -2071,7 +2071,6 @@ mod tests {
             state.offered.insert(
                 key,
                 OfferedService {
-                    major_version: 1,
                     minor_version: 0,
                     requests_tx: requests_tx.clone(),
                     last_offer: tokio::time::Instant::now(),
@@ -2156,7 +2155,6 @@ mod tests {
                 major_version: 1,
             },
             OfferedService {
-                major_version: 1,
                 minor_version: 0,
                 requests_tx,
                 last_offer: tokio::time::Instant::now(),

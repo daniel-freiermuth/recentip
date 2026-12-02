@@ -342,7 +342,6 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
     state.offered.insert(
         key,
         OfferedService {
-            major_version,
             minor_version,
             requests_tx,
             last_offer: Instant::now(),
@@ -635,11 +634,11 @@ pub fn handle_incoming_request(
     // Validate interface version (which equals major version per feat_req_someip_92)
     // Per feat_req_someip_371: return E_WRONG_INTERFACE_VERSION (0x08) on mismatch
     // Per feat_req_someip_718: this check comes after service ID check
-    if header.interface_version != offering.major_version {
+    if header.interface_version != service_key.major_version {
         tracing::warn!(
             "Interface version mismatch for service 0x{:04x}: expected 0x{:02x}, got 0x{:02x} from {}",
             header.service_id,
-            offering.major_version,
+            service_key.major_version,
             header.interface_version,
             from
         );
@@ -713,7 +712,7 @@ pub fn handle_incoming_fire_forget(
 ) {
     // Find matching offering with service_id validation
     // If service_key is provided (from server RPC socket), validate service_id matches
-    let Some((_, offered)) = state.offered.iter().find(|(key, svc)| {
+    let Some((service_key, offered)) = state.offered.iter().find(|(key, svc)| {
         key.service_id == header.service_id
             && svc
                 .rpc_socket(transport)
@@ -724,11 +723,11 @@ pub fn handle_incoming_fire_forget(
 
     // Validate interface version (which equals major version per feat_req_someip_92)
     // Per feat_req_someip_654: no error response for fire-and-forget, just silently drop
-    if header.interface_version != offered.major_version {
+    if header.interface_version != service_key.major_version {
         tracing::warn!(
             "Fire-and-forget interface version mismatch for service 0x{:04x}: expected 0x{:02x}, got 0x{:02x} from {}",
             header.service_id,
-            offered.major_version,
+            service_key.major_version,
             header.interface_version,
             from
         );
