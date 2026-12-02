@@ -398,7 +398,7 @@ pub fn handle_stop_offer(entry: &SdEntry, state: &mut RuntimeState, actions: &mu
 
 /// Whether any discovered service still offers `tcp_endpoint`, i.e. the pooled TCP
 /// connection to that endpoint is still shared with a live service.
-fn is_tcp_endpoint_in_use(state: &RuntimeState, tcp_endpoint: SocketAddrV4) -> bool {
+pub fn is_tcp_endpoint_in_use(state: &RuntimeState, tcp_endpoint: SocketAddrV4) -> bool {
     state.discovered.iter().any(|service| {
         matches!(
             service.offered_endpoints,
