@@ -2118,10 +2118,12 @@ fn test_is_offer_alive_ttl_expiration() {
     sim.run().unwrap();
 }
 
-/// Test that is_offer_alive() detects TTL expiry gap when cyclic delay exceeds TTL
+/// Test that is_offer_alive() detects TTL expiry gap when offers are refreshed
+/// less often than their TTL.
 /// Uses a static proxy (no Find requests) to observe the gap between TTL expiry
-/// and the next cyclic offer. With offer_ttl=5s and cyclic_offer_delay=10s,
-/// there's a 5-second window where the service appears dead.
+/// and the next offer. A raw wire-level server is needed because the runtime
+/// refuses `cyclic_offer_delay >= offer_ttl`: it sends offers with TTL=5s at
+/// t~0.5s and t~10.5s, leaving a 5-second window where the service appears dead.
 #[test_log::test]
 fn test_is_offer_alive_ttl_cleanup() {
     use recentip::handle::OfferedService;
@@ -2131,23 +2133,18 @@ fn test_is_offer_alive_ttl_cleanup() {
         .build();
 
     sim.host("server", || async {
-        let runtime = crate::helpers::turmoil_builder("server")
-            .offer_ttl(5) // TTL: 5 seconds
-            .cyclic_offer_delay(10_000) // Cyclic delay: 10 seconds (exceeds TTL!)
-            .start_turmoil()
-            .await
-            .unwrap();
+        let my_ip: std::net::Ipv4Addr = turmoil::lookup("server").to_string().parse().unwrap();
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        let sd_multicast: std::net::SocketAddr = "239.255.0.1:30490".parse().unwrap();
+        let mut wire_server = helpers::WireServer::new();
 
-        let _offering = runtime
-            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(1, 0)
-            .udp_port(30491)
-            .start()
-            .await
-            .unwrap();
-
-        // Keep offering throughout test (cyclic offers at t=0, t=10, etc.)
-        tokio::time::sleep(Duration::from_secs(18)).await;
+        // Offer with TTL 5s, refreshed only every 10s (cyclic delay exceeds TTL)
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let offer = wire_server.build_offer(TEST_SERVICE_ID, 0x0001, 1, 0, my_ip, 30491, 5);
+            sd_socket.send_to(&offer, sd_multicast).await?;
+            tokio::time::sleep(Duration::from_millis(9_500)).await;
+        }
 
         Ok(())
     });
@@ -2346,18 +2343,34 @@ fn test_discovered_services() {
 }
 
 /// A TTL of 0 means "stop" on the wire (StopOffer / StopSubscribe), and a
-/// cyclic offer delay of 0 floods the SD multicast group. The builder must
-/// reject these values instead of starting a runtime that can never be
-/// discovered / subscribed to.
+/// cyclic offer delay of 0 floods the SD multicast group. TTLs above the
+/// 24-bit wire maximum cannot be encoded, and a cyclic offer delay that is
+/// not strictly shorter than the offer TTL lets every offer expire before
+/// it is refreshed. The builder must reject these values instead of starting
+/// a runtime that can never be (reliably) discovered / subscribed to.
 #[test_log::test]
-fn test_start_rejects_zero_ttls_and_cyclic_delay() {
+fn test_start_rejects_invalid_sd_timing() {
     use recentip::config::{MulticastAddress, UnicastAddress};
     type Builder = recentip::SomeIpBuilder<UnicastAddress, MulticastAddress>;
     type Configure = fn(Builder) -> Builder;
-    let cases: [(&str, Configure); 3] = [
+    const TOO_LARGE_TTL: u32 = 0xFF_FFFF + 1;
+    let cases: [(&str, Configure); 10] = [
         ("offer_ttl", |b| b.offer_ttl(0)),
+        ("find_ttl", |b| b.find_ttl(0)),
         ("subscribe_ttl", |b| b.subscribe_ttl(0)),
         ("cyclic_offer_delay", |b| b.cyclic_offer_delay(0)),
+        ("offer_ttl", |b| b.offer_ttl(TOO_LARGE_TTL)),
+        ("find_ttl", |b| b.find_ttl(TOO_LARGE_TTL)),
+        ("subscribe_ttl", |b| b.subscribe_ttl(u32::MAX)),
+        ("cyclic_offer_delay", |b| {
+            b.offer_ttl(1).cyclic_offer_delay(1000)
+        }),
+        ("cyclic_offer_delay", |b| {
+            b.offer_ttl(3).cyclic_offer_delay(5000)
+        }),
+        // Delay equal to the default offer_ttl (3600 s): offers expire exactly
+        // when they would be refreshed.
+        ("cyclic_offer_delay", |b| b.cyclic_offer_delay(3_600_000)),
     ];
 
     for (field, configure) in cases {
@@ -2375,8 +2388,49 @@ fn test_start_rejects_zero_ttls_and_cyclic_delay() {
                     "Config error should name {field}, got: {}",
                     e.message
                 ),
-                Err(e) => panic!("{field}=0: expected Config error, got: {e:?}"),
-                Ok(_) => panic!("{field}=0: start() must reject the value, but succeeded"),
+                Err(e) => panic!("{field}: expected Config error, got: {e:?}"),
+                Ok(_) => panic!("{field}: start() must reject the value, but succeeded"),
+            }
+            Ok(())
+        });
+
+        sim.run().unwrap();
+    }
+}
+
+/// Boundary values that satisfy the SD timing invariants must still start:
+/// the 24-bit maximum TTL (`SD_TTL_INFINITE`, "until next reboot"), a cyclic
+/// offer delay just below the offer TTL, and a cyclic offer delay not below
+/// the TTL when offers never expire.
+#[test_log::test]
+fn test_start_accepts_boundary_sd_timing() {
+    use recentip::config::{MulticastAddress, SD_TTL_INFINITE, UnicastAddress};
+    type Builder = recentip::SomeIpBuilder<UnicastAddress, MulticastAddress>;
+    type Configure = fn(Builder) -> Builder;
+    let cases: [(&str, Configure); 3] = [
+        ("delay just below offer_ttl", |b| {
+            b.offer_ttl(1).cyclic_offer_delay(999)
+        }),
+        ("all TTLs at 24-bit maximum", |b| {
+            b.offer_ttl(SD_TTL_INFINITE)
+                .find_ttl(SD_TTL_INFINITE)
+                .subscribe_ttl(SD_TTL_INFINITE)
+        }),
+        ("infinite offer_ttl with delay equal to it", |b| {
+            b.offer_ttl(SD_TTL_INFINITE)
+                .cyclic_offer_delay(u64::from(SD_TTL_INFINITE) * 1000)
+        }),
+    ];
+
+    for (case, configure) in cases {
+        let mut sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(5))
+            .build();
+
+        sim.client("node", async move {
+            let builder = crate::helpers::turmoil_builder("node");
+            if let Err(e) = configure(builder).start_turmoil().await {
+                panic!("{case}: start() must accept the configuration, got: {e:?}");
             }
             Ok(())
         });

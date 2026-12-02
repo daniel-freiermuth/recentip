@@ -52,8 +52,8 @@
 
 use crate::config::{
     DEFAULT_CYCLIC_OFFER_DELAY, DEFAULT_FIND_TTL, DEFAULT_OFFER_TTL, DEFAULT_SD_PORT,
-    DEFAULT_SUBSCRIBE_TTL, MulticastAddress, RuntimeConfig, TcpKeepaliveConfig, Transport,
-    TransportPolicy, UnicastAddress, clamp_ttl_to_24bit,
+    DEFAULT_SUBSCRIBE_TTL, MulticastAddress, RuntimeConfig, SD_TTL_INFINITE, TcpKeepaliveConfig,
+    Transport, TransportPolicy, UnicastAddress,
 };
 use crate::error::{ConfigError, Error, Result};
 use crate::handles::SomeIp;
@@ -257,16 +257,16 @@ impl<A, MC> SomeIpBuilder<A, MC> {
     }
     /// Set the TTL for `OfferService` entries (in seconds).
     ///
-    /// Values exceeding the 24-bit maximum (0xFFFFFF = 16,777,215) will be
-    /// clamped to `SD_TTL_INFINITE` to prevent silent truncation during
-    /// serialization.
-    ///
-    /// Must be non-zero: a TTL of 0 encodes `StopOfferService` on the wire.
+    /// Must be non-zero (a TTL of 0 encodes `StopOfferService` on the wire)
+    /// and must fit the 24-bit SD TTL field (at most
+    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE) = 0xFFFFFF, which
+    /// means "until next reboot"). Unless infinite, it must also be strictly
+    /// greater than [`cyclic_offer_delay`](SomeIpBuilder::cyclic_offer_delay).
     /// [`start`](SomeIpBuilder::start) returns [`Error::Config`] otherwise.
     ///
     /// Default: 3600 seconds
-    pub fn offer_ttl(mut self, ttl: u32) -> Self {
-        self.offer_ttl = clamp_ttl_to_24bit(ttl, "offer_ttl");
+    pub const fn offer_ttl(mut self, ttl: u32) -> Self {
+        self.offer_ttl = ttl;
         self
     }
 
@@ -275,13 +275,13 @@ impl<A, MC> SomeIpBuilder<A, MC> {
     /// So far, this option is pretty irrelevant as clients don't, but the
     /// behavior might change in the future.
     ///
-    /// Values exceeding the 24-bit maximum (0xFFFFFF = 16,777,215) will be
-    /// clamped to `SD_TTL_INFINITE` to prevent silent truncation during
-    /// serialization.
+    /// Must be non-zero and must fit the 24-bit SD TTL field (at most
+    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE)).
+    /// [`start`](SomeIpBuilder::start) returns [`Error::Config`] otherwise.
     ///
     /// Default: 3600 seconds
-    pub fn find_ttl(mut self, ttl: u32) -> Self {
-        self.find_ttl = clamp_ttl_to_24bit(ttl, "find_ttl");
+    pub const fn find_ttl(mut self, ttl: u32) -> Self {
+        self.find_ttl = ttl;
         self
     }
 
@@ -319,20 +319,25 @@ impl<A, MC> SomeIpBuilder<A, MC> {
     /// participant reliability. For events delivered via TCP, there is no
     /// point in setting a finite subscription TTL.
     ///
-    /// Must be non-zero: a TTL of 0 encodes `StopSubscribeEventgroup` on the
-    /// wire. [`start`](SomeIpBuilder::start) returns [`Error::Config`]
-    /// otherwise.
+    /// Must be non-zero (a TTL of 0 encodes `StopSubscribeEventgroup` on the
+    /// wire) and must fit the 24-bit SD TTL field (at most
+    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE)).
+    /// [`start`](SomeIpBuilder::start) returns [`Error::Config`] otherwise.
     ///
     /// Default: 3600 seconds
-    pub fn subscribe_ttl(mut self, ttl: u32) -> Self {
-        self.subscribe_ttl = clamp_ttl_to_24bit(ttl, "subscribe_ttl");
+    pub const fn subscribe_ttl(mut self, ttl: u32) -> Self {
+        self.subscribe_ttl = ttl;
         self
     }
 
     /// Set interval between cyclic offers (in milliseconds).
     ///
-    /// This must be strictly less than `offer_ttl` and non-zero.
-    /// [`start`](SomeIpBuilder::start) returns [`Error::Config`] for 0.
+    /// This must be non-zero and, unless `offer_ttl` is
+    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE), strictly less than
+    /// `offer_ttl` (note the units: milliseconds here, seconds there).
+    /// Otherwise remote peers would see every offer expire before it is
+    /// refreshed. [`start`](SomeIpBuilder::start) returns [`Error::Config`]
+    /// if either condition is violated.
     ///
     /// Default: 1000 ms
     pub const fn cyclic_offer_delay(mut self, delay_ms: u64) -> Self {
@@ -533,9 +538,12 @@ impl SomeIpBuilder<UnicastAddress, MulticastAddress> {
         T: TcpStream,
         L: TcpListener<Stream = T>,
     {
-        reject_zero(u64::from(self.offer_ttl), "offer_ttl")?;
-        reject_zero(u64::from(self.subscribe_ttl), "subscribe_ttl")?;
-        reject_zero(self.cyclic_offer_delay, "cyclic_offer_delay")?;
+        validate_sd_timing(
+            self.offer_ttl,
+            self.find_ttl,
+            self.subscribe_ttl,
+            self.cyclic_offer_delay,
+        )?;
 
         let config = RuntimeConfig {
             sd_multicast: self.sd_multicast,
@@ -555,14 +563,52 @@ impl SomeIpBuilder<UnicastAddress, MulticastAddress> {
     }
 }
 
+/// Validate SD timing values before they reach the wire.
+///
+/// Rejects values with stop/flood semantics (0), TTLs that do not fit the
+/// 24-bit SD TTL field, and a cyclic offer delay that would let a finite
+/// offer expire before it is refreshed.
+fn validate_sd_timing(
+    offer_ttl: u32,
+    find_ttl: u32,
+    subscribe_ttl: u32,
+    cyclic_offer_delay_ms: u64,
+) -> Result<()> {
+    for (ttl, field_name) in [
+        (offer_ttl, "offer_ttl"),
+        (find_ttl, "find_ttl"),
+        (subscribe_ttl, "subscribe_ttl"),
+    ] {
+        reject_zero(u64::from(ttl), field_name)?;
+        if ttl > SD_TTL_INFINITE {
+            return Err(config_error(format!(
+                "{field_name} {ttl} exceeds the 24-bit SD TTL maximum \
+                 ({SD_TTL_INFINITE} = SD_TTL_INFINITE)"
+            )));
+        }
+    }
+    reject_zero(cyclic_offer_delay_ms, "cyclic_offer_delay")?;
+
+    let offer_ttl_ms = u64::from(offer_ttl) * 1000;
+    if offer_ttl != SD_TTL_INFINITE && cyclic_offer_delay_ms >= offer_ttl_ms {
+        return Err(config_error(format!(
+            "cyclic_offer_delay ({cyclic_offer_delay_ms} ms) must be strictly less \
+             than offer_ttl ({offer_ttl} s = {offer_ttl_ms} ms)"
+        )));
+    }
+    Ok(())
+}
+
 /// Reject a configuration value of 0 where 0 has stop/flood semantics.
 fn reject_zero(value: u64, field_name: &str) -> Result<()> {
     if value == 0 {
-        return Err(Error::Config(ConfigError::new(format!(
-            "{field_name} must be greater than 0"
-        ))));
+        return Err(config_error(format!("{field_name} must be greater than 0")));
     }
     Ok(())
+}
+
+fn config_error(message: String) -> Error {
+    Error::Config(ConfigError::new(message))
 }
 
 // Feature-gated turmoil helper
