@@ -11,10 +11,7 @@
 //! | [`Error::Io`] | Network I/O failure | Maybe (retry) |
 //! | [`Error::Config`] | Invalid configuration | No (fix config) |
 //! | [`Error::Protocol`] | Wire protocol violation | No (bug/incompatibility) |
-//! | [`Error::ServiceUnavailable`] | Service not found/offline | Maybe (retry later) |
-//! | [`Error::NotSubscribed`] | Eventgroup not subscribed | Yes (subscribe first) |
 //! | [`Error::RuntimeShutdown`] | `SomeIp` was dropped | No (restart app) |
-//! | [`Error::ChannelFull`] | Event dropped due to backpressure | Yes (slow down) |
 //! | [`Error::AlreadyOffered`] | Duplicate offer attempt | Yes (use existing) |
 //! | [`Error::SubscriptionRejected`] | Server rejected subscription | Maybe (check eventgroup) |
 //! | [`Error::NotAvailable`] | Service discovery timed out | Yes (retry later) |
@@ -31,9 +28,6 @@
 //!
 //!     match proxy.call(method, payload).await {
 //!         Ok(response) => { /* success */ }
-//!         Err(Error::ServiceUnavailable) => {
-//!             // Service went offline, maybe retry
-//!         }
 //!         Err(Error::RuntimeShutdown) => {
 //!             // Application is shutting down
 //!             return Err(Error::RuntimeShutdown);
@@ -81,32 +75,11 @@ pub enum Error {
     /// Check protocol versions and message formats.
     Protocol(ProtocolError),
 
-    /// The requested service is not available.
-    ///
-    /// Causes:
-    /// - Service hasn't been discovered yet
-    /// - Service went offline (TTL expired)
-    /// - No server is offering this service
-    ServiceUnavailable,
-
-    /// Not subscribed to the eventgroup.
-    ///
-    /// Call `subscribe()` before trying to receive events.
-    NotSubscribed,
-
     /// The runtime has shut down.
     ///
     /// Occurs when the [`SomeIp`](crate::SomeIp) is dropped while
     /// operations are pending. Application is terminating.
     RuntimeShutdown,
-
-    /// Channel full, event was dropped due to backpressure.
-    ///
-    /// The receiver isn't consuming events fast enough. Consider:
-    /// - Processing events faster
-    /// - Increasing channel capacity
-    /// - Dropping old events
-    ChannelFull,
 
     /// Service/instance is already offered or bound.
     ///
@@ -158,10 +131,7 @@ impl fmt::Display for Error {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Config(e) => write!(f, "Configuration error: {}", e.message),
             Self::Protocol(e) => write!(f, "Protocol error: {}", e.message),
-            Self::ServiceUnavailable => write!(f, "Service unavailable"),
-            Self::NotSubscribed => write!(f, "Not subscribed to eventgroup"),
             Self::RuntimeShutdown => write!(f, "SomeIp has shut down"),
-            Self::ChannelFull => write!(f, "Channel full, event dropped"),
             Self::AlreadyOffered => write!(f, "Service/instance is already offered or bound"),
             Self::SubscriptionRejected => write!(f, "Subscription rejected by server"),
             Self::NotAvailable => write!(f, "Service could not be found"),
