@@ -2946,3 +2946,1176 @@ fn udp_resubscribe_on_fixed_port_right_after_drop_succeeds() {
 fn udp_resubscribe_on_fixed_port_right_after_drop_succeeds_while_other_socket_open() {
     run_fixed_port_release_scenario(AfterDrop::ResubscribeImmediatelyWhileOtherSocketOpen);
 }
+
+// ============================================================================
+// STALE SUBSCRIPTION ENDPOINT TESTS
+// ============================================================================
+
+/// Service withdrawn by StopOffer and offered again.
+const REOFFER_SERVICE_ID: u16 = 0x6634;
+/// Fixed local port of the client's dedicated subscription socket (StopOffer test).
+const REOFFER_CLIENT_PORT: u16 = 49635;
+/// Service whose first subscription is NACKed by a wire-level server.
+const NACK_SERVICE_ID: u16 = 0x6635;
+/// Fixed local port of the client's dedicated subscription socket (NACK test).
+const NACK_CLIENT_PORT: u16 = 49636;
+/// Event the server sends to the re-established subscription.
+const STALE_TEST_EVENT_ID: u16 = 0x8001;
+
+/// Start a client runtime whose only transport preference is UDP on `port`.
+async fn start_fixed_port_client(
+    port: u16,
+) -> recentip::SomeIp<turmoil::net::UdpSocket, turmoil::net::TcpStream, turmoil::net::TcpListener> {
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    crate::helpers::turmoil_builder("client")
+        .transport_policy(TransportPolicy::new(vec![
+            TransportPreference::udp().with_port(port),
+        ]))
+        .start_turmoil()
+        .await
+        .unwrap()
+}
+
+/// A fixed-port subscription whose service was withdrawn (StopOffer) must not
+/// leave its port registered once the application drops it: the dedicated
+/// socket closed with the subscription, so re-subscribing on the same port
+/// after the service is offered again must bind a new socket and get events.
+#[test_log::test]
+fn udp_resubscribe_on_fixed_port_after_stop_offer_receives_events() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let eventgroup = recentip::EventgroupId::new(0x0001).unwrap();
+
+        let mut first = runtime
+            .offer(REOFFER_SERVICE_ID, recentip::InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::helpers::wait_for_subscription(&mut first),
+        )
+        .await
+        .expect("timed out waiting for the first subscription")
+        .expect("offering closed before the first subscription");
+
+        // Withdraw the service (StopOffer) while the client subscription is alive.
+        drop(first);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let second = runtime
+            .offer(REOFFER_SERVICE_ID, recentip::InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let event = second
+            .event(recentip::EventId::new(STALE_TEST_EVENT_ID).unwrap())
+            .eventgroup(eventgroup)
+            .create()
+            .await
+            .unwrap();
+
+        // The server may count the re-subscription from the same endpoint as a
+        // renewal (no `ServiceEvent::Subscribe`), so notify for a fixed period
+        // instead of waiting for it.
+        for _ in 0..50 {
+            event.notify(b"after-reoffer").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = start_fixed_port_client(REOFFER_CLIENT_PORT).await;
+        let eventgroup = recentip::EventgroupId::new(0x0001).unwrap();
+
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(REOFFER_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("discovery timeout")
+        .expect("service available");
+        let first = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+            .await
+            .expect("first subscribe timeout")
+            .expect("first subscribe binds the fixed port");
+
+        // Let the StopOffer arrive before the application drops its subscription.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(first);
+        drop(proxy);
+        // Re-discover only after the server offered again (1 s after its StopOffer):
+        // a late multicast offer of the withdrawn offering can re-add the service
+        // before that, and subscribing to it would be NACKed.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(REOFFER_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("re-discovery timeout")
+        .expect("service offered again");
+        let mut second = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+            .await
+            .expect("re-subscribe timeout")
+            .expect("re-subscribe on the fixed port succeeds");
+
+        let received = tokio::time::timeout(Duration::from_secs(5), second.next()).await;
+        assert!(
+            matches!(received, Ok(Some(_))),
+            "re-subscription on fixed port {REOFFER_CLIENT_PORT} after StopOffer and re-offer \
+             received no event (got {received:?})"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// A NACKed fixed-port subscription must not leave its port registered: the
+/// dedicated socket closed when `subscribe` returned the rejection, so the
+/// next subscribe on the same port must bind a new socket and get events.
+#[test_log::test]
+fn udp_resubscribe_on_fixed_port_after_nack_receives_events() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    // Wire-level server: NACKs the first SubscribeEventgroup, ACKs every later
+    // one and then sends one event to the endpoint the client advertised.
+    sim.host("server", || async {
+        let server_ip = crate::helpers::ipv4(turmoil::lookup("server"));
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+        let event_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30491").await?;
+        let sd_multicast: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+        let mut multicast_session: u16 = 1;
+        let mut unicast_session: u16 = 1;
+        let mut rejected_once = false;
+        let mut buf = vec![0u8; 65535];
+
+        loop {
+            let offer = build_sd_offer(
+                NACK_SERVICE_ID,
+                0x0001,
+                1,
+                0,
+                server_ip,
+                30491,
+                0x11, // UDP
+                3600,
+                multicast_session,
+                multicast_session == 1,
+                false,
+            );
+            multicast_session += 1;
+            sd_socket.send_to(&offer, sd_multicast).await?;
+
+            let Ok(Ok((len, from))) =
+                tokio::time::timeout(Duration::from_millis(200), sd_socket.recv_from(&mut buf))
+                    .await
+            else {
+                continue;
+            };
+            let data = &buf[..len];
+            // Only SubscribeEventgroup (entry type 0x06) for our service.
+            if data.len() < 40
+                || data[24] != 0x06
+                || u16::from_be_bytes([data[28], data[29]]) != NACK_SERVICE_ID
+            {
+                continue;
+            }
+            let Some(endpoint) = extract_ipv4_endpoint(data) else {
+                continue;
+            };
+            let eventgroup_id = u16::from_be_bytes([data[38], data[39]]);
+            let requested_ttl = u32::from_be_bytes([0, data[33], data[34], data[35]]);
+
+            // TTL 0 turns the SubscribeEventgroupAck entry into a NACK.
+            let ttl = if rejected_once { requested_ttl } else { 0 };
+            let reply = build_sd_subscribe_ack(
+                NACK_SERVICE_ID,
+                0x0001,
+                1,
+                eventgroup_id,
+                ttl,
+                unicast_session,
+                unicast_session == 1,
+            );
+            unicast_session += 1;
+            sd_socket.send_to(&reply, from).await?;
+
+            if rejected_once {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let event = crate::helpers::SomeIpPacketBuilder::notification(
+                    NACK_SERVICE_ID,
+                    STALE_TEST_EVENT_ID,
+                )
+                .payload(b"after-nack")
+                .build();
+                let _ = event_socket.send_to(&event, endpoint).await;
+            }
+            rejected_once = true;
+        }
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = start_fixed_port_client(NACK_CLIENT_PORT).await;
+        let eventgroup = recentip::EventgroupId::new(0x0001).unwrap();
+
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(NACK_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("discovery timeout")
+        .expect("service available");
+
+        let rejected = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+            .await
+            .expect("first subscribe timeout");
+        assert!(
+            matches!(rejected, Err(recentip::Error::SubscriptionRejected)),
+            "first subscribe must be rejected by the server's NACK"
+        );
+
+        let mut accepted =
+            tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+                .await
+                .expect("second subscribe timeout")
+                .expect("second subscribe is acknowledged");
+
+        let received = tokio::time::timeout(Duration::from_secs(5), accepted.next()).await;
+        assert!(
+            matches!(received, Ok(Some(_))),
+            "subscription on fixed port {NACK_CLIENT_PORT} after a NACK received no event \
+             (got {received:?})"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// Service whose second-eventgroup subscribe is cancelled before its ACK.
+const CANCEL_FIRST_SERVICE_ID: u16 = 0x6636;
+/// Service whose second-eventgroup subscription must not reuse the cancelled port.
+const CANCEL_SECOND_SERVICE_ID: u16 = 0x6637;
+
+/// A subscribe future cancelled before the ACK closes the dedicated socket it
+/// opened; a later `PortSpec::Any` subscription of another service looking for
+/// a reusable endpoint must not pick that closed socket's port.
+#[test_log::test]
+fn udp_subscription_does_not_reuse_port_of_cancelled_subscribe() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let _first = runtime
+            .offer(CANCEL_FIRST_SERVICE_ID, recentip::InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let second = runtime
+            .offer(CANCEL_SECOND_SERVICE_ID, recentip::InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let event = second
+            .event(recentip::EventId::new(STALE_TEST_EVENT_ID).unwrap())
+            .eventgroup(recentip::EventgroupId::new(0x0002).unwrap())
+            .create()
+            .await
+            .unwrap();
+
+        for _ in 0..100 {
+            event.notify(b"second-eg2").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+        let eventgroup_1 = recentip::EventgroupId::new(0x0001).unwrap();
+        let eventgroup_2 = recentip::EventgroupId::new(0x0002).unwrap();
+
+        let first_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(CANCEL_FIRST_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("first service discovery timeout")
+        .expect("first service available");
+        let second_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(CANCEL_SECOND_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("second service discovery timeout")
+        .expect("second service available");
+
+        // First subscription of the first service → shared client RPC endpoint.
+        let _first_eg1 =
+            tokio::time::timeout(Duration::from_secs(5), first_proxy.subscribe(eventgroup_1))
+                .await
+                .expect("first service EG1 subscribe timeout")
+                .expect("first service EG1 subscribe");
+        // Second eventgroup → dedicated socket; give up before the ACK arrives.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(1),
+            first_proxy.subscribe(eventgroup_2),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "first service EG2 subscribe must still await its ACK after 1 ms"
+        );
+
+        // First subscription of the second service → shared client RPC endpoint.
+        let _second_eg1 =
+            tokio::time::timeout(Duration::from_secs(5), second_proxy.subscribe(eventgroup_1))
+                .await
+                .expect("second service EG1 subscribe timeout")
+                .expect("second service EG1 subscribe");
+        // Needs an endpoint other than the RPC port: the cancelled socket's port is
+        // the only other candidate, but nothing listens on it any more.
+        let mut second_eg2 =
+            tokio::time::timeout(Duration::from_secs(5), second_proxy.subscribe(eventgroup_2))
+                .await
+                .expect("second service EG2 subscribe timeout")
+                .expect("second service EG2 subscribe");
+
+        let received = tokio::time::timeout(Duration::from_secs(3), second_eg2.next()).await;
+        assert!(
+            matches!(&received, Ok(Some(event)) if event.event_id.value() == STALE_TEST_EVENT_ID),
+            "second service EG2 subscription received no event (got {received:?})"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// Service whose fixed-port subscribe is cancelled before its ACK.
+const ABANDONED_SERVICE_ID: u16 = 0x6638;
+/// Service subscribed on the same fixed port right after the cancellation.
+const SUCCESSOR_SERVICE_ID: u16 = 0x6639;
+/// Fixed local port shared by both subscribe attempts.
+const ABANDONED_CLIENT_PORT: u16 = 49637;
+
+/// A subscribe cancelled before its ACK must not leave the server sending its
+/// events to the fixed port: once another service's subscription binds that
+/// port, it must receive only its own service's events.
+#[test_log::test]
+fn udp_fixed_port_after_cancelled_subscribe_receives_only_own_service_events() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let eventgroup = recentip::EventgroupId::new(0x0001).unwrap();
+        let event_id = recentip::EventId::new(STALE_TEST_EVENT_ID).unwrap();
+
+        let abandoned = runtime
+            .offer(ABANDONED_SERVICE_ID, recentip::InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let successor = runtime
+            .offer(SUCCESSOR_SERVICE_ID, recentip::InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let abandoned_event = abandoned
+            .event(event_id)
+            .eventgroup(eventgroup)
+            .create()
+            .await
+            .unwrap();
+        let successor_event = successor
+            .event(event_id)
+            .eventgroup(eventgroup)
+            .create()
+            .await
+            .unwrap();
+
+        for _ in 0..100 {
+            abandoned_event.notify(b"from-abandoned").await.unwrap();
+            successor_event.notify(b"from-successor").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = start_fixed_port_client(ABANDONED_CLIENT_PORT).await;
+        let eventgroup = recentip::EventgroupId::new(0x0001).unwrap();
+
+        let abandoned_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(ABANDONED_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("abandoned service discovery timeout")
+        .expect("abandoned service available");
+        let successor_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(SUCCESSOR_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("successor service discovery timeout")
+        .expect("successor service available");
+
+        // Give up before the ACK: no `Subscription` is ever returned for it.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(1),
+            abandoned_proxy.subscribe(eventgroup),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "abandoned subscribe must still await its ACK after 1 ms"
+        );
+
+        let mut successor_sub = tokio::time::timeout(
+            Duration::from_secs(5),
+            successor_proxy.subscribe(eventgroup),
+        )
+        .await
+        .expect("successor subscribe timeout")
+        .expect("successor subscribe on the fixed port");
+
+        let mut from_abandoned = 0_u32;
+        let mut from_successor = 0_u32;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = successor_sub.next().await {
+                match event.payload.as_ref() {
+                    b"from-abandoned" => from_abandoned += 1,
+                    b"from-successor" => from_successor += 1,
+                    other => panic!("unexpected payload {other:?}"),
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(
+            from_abandoned, 0,
+            "successor subscription on fixed port {ABANDONED_CLIENT_PORT} received events of \
+             the cancelled subscription's service ({from_successor} of its own)"
+        );
+        assert!(
+            from_successor > 0,
+            "successor subscription on fixed port {ABANDONED_CLIENT_PORT} received no event"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// Service subscribed again right after a cancelled subscribe of the same eventgroup.
+const RETRY_SERVICE_ID: u16 = 0x663A;
+/// Fixed local port used by both subscribe attempts of the retry test.
+const RETRY_CLIENT_PORT: u16 = 49638;
+
+/// Timeout-then-retry: a subscribe cancelled before its ACK, immediately
+/// followed by a subscribe of the same eventgroup on the same fixed port, must
+/// end with the server subscribed and the retry receiving events.
+///
+/// The subscribe TTL is infinite, so offer-triggered renewals do not re-send
+/// the Subscribe and cannot hide a retry that never subscribed.
+#[test_log::test]
+fn udp_retry_after_cancelled_subscribe_receives_events() {
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let offering = runtime
+            .offer(RETRY_SERVICE_ID, recentip::InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let event = offering
+            .event(recentip::EventId::new(STALE_TEST_EVENT_ID).unwrap())
+            .eventgroup(recentip::EventgroupId::new(0x0001).unwrap())
+            .create()
+            .await
+            .unwrap();
+
+        for _ in 0..120 {
+            event.notify(b"retry").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = crate::helpers::turmoil_builder("client")
+            .transport_policy(TransportPolicy::new(vec![
+                TransportPreference::udp().with_port(RETRY_CLIENT_PORT),
+            ]))
+            .subscribe_ttl(0xFF_FFFF)
+            .start_turmoil()
+            .await
+            .unwrap();
+        let eventgroup = recentip::EventgroupId::new(0x0001).unwrap();
+
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(RETRY_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("discovery timeout")
+        .expect("service available");
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(1), proxy.subscribe(eventgroup)).await;
+        assert!(
+            cancelled.is_err(),
+            "first subscribe must still await its ACK after 1 ms"
+        );
+
+        let mut retry = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+            .await
+            .expect("retry subscribe timeout")
+            .expect("retry subscribe on the fixed port");
+
+        let received = tokio::time::timeout(Duration::from_secs(3), retry.next()).await;
+        assert!(
+            matches!(received, Ok(Some(_))),
+            "retry subscription on fixed port {RETRY_CLIENT_PORT} after a cancelled subscribe \
+             received no event (got {received:?})"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// Service whose offers stop reaching the client while its server keeps running.
+const EXPIRED_SERVICE_ID: u16 = 0x663B;
+/// Service subscribed on the same fixed port after the first one expired.
+const SURVIVOR_SERVICE_ID: u16 = 0x663C;
+/// Fixed local port shared by both subscriptions of the TTL-expiry test.
+const EXPIRY_CLIENT_PORT: u16 = 49639;
+
+/// A subscription removed by discovered-service TTL expiry must be stopped on
+/// the server: otherwise the server keeps sending that service's events to the
+/// fixed port, and the next subscription bound to it receives them.
+///
+/// The wire-level server offers the expired service (offer TTL 1 s) only for
+/// the first 1.5 s but keeps notifying its subscribers until they send
+/// StopSubscribe, like a server whose multicast offers no longer arrive.
+#[test_log::test]
+fn udp_fixed_port_after_ttl_expiry_receives_only_own_service_events() {
+    use crate::wire_format::helpers::{ParsedSdOption, parse_sd_message};
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        // No latency jitter: reordered SD messages of the wire server (its ACKs are
+        // sent back to back) would look like a server reboot to the client.
+        .max_message_latency(Duration::from_millis(0))
+        .build();
+
+    sim.host("server", || async {
+        let server_ip = crate::helpers::ipv4(turmoil::lookup("server"));
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+        let event_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30491").await?;
+        let sd_multicast: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let mut multicast_session: u16 = 1;
+        let mut unicast_session: u16 = 1;
+        // (service_id, client endpoint) of every live subscription.
+        let mut subscribers: Vec<(u16, SocketAddr)> = Vec::new();
+        let mut buf = vec![0u8; 65535];
+
+        while started.elapsed() < Duration::from_secs(10) {
+            // One multicast SD message per 100 ms tick: two sent back to back may
+            // arrive reordered, which the client takes for a server reboot. During
+            // the first 1.5 s every other tick offers the expiring service.
+            let (service_id, ttl) =
+                if started.elapsed() < Duration::from_millis(1500) && multicast_session % 2 == 0 {
+                    (EXPIRED_SERVICE_ID, 1)
+                } else {
+                    (SURVIVOR_SERVICE_ID, 3600)
+                };
+            let offer = build_sd_offer(
+                service_id,
+                0x0001,
+                1,
+                0,
+                server_ip,
+                30491,
+                0x11, // UDP
+                ttl,
+                multicast_session,
+                true,
+                false,
+            );
+            multicast_session += 1;
+            sd_socket.send_to(&offer, sd_multicast).await?;
+
+            // Handle every SD message of this 100 ms tick (the server also receives
+            // its own multicast offers, so one recv per tick would fall behind).
+            let tick_end = tokio::time::Instant::now() + Duration::from_millis(100);
+            while let Ok(Ok((len, from))) =
+                tokio::time::timeout_at(tick_end, sd_socket.recv_from(&mut buf)).await
+            {
+                let Some((_header, sd)) = parse_sd_message(&buf[..len]) else {
+                    continue;
+                };
+                for entry in sd.subscribe_entries() {
+                    let Some(ParsedSdOption::Ipv4Endpoint { addr, port, .. }) =
+                        sd.option_at(entry.index_1st_option)
+                    else {
+                        continue;
+                    };
+                    let endpoint = SocketAddr::from((*addr, *port));
+                    let subscriber = (entry.service_id, endpoint);
+                    if entry.is_stop() {
+                        subscribers.retain(|s| *s != subscriber);
+                        continue;
+                    }
+                    if !subscribers.contains(&subscriber) {
+                        subscribers.push(subscriber);
+                    }
+                    let ack = build_sd_subscribe_ack(
+                        entry.service_id,
+                        entry.instance_id,
+                        entry.major_version,
+                        entry.eventgroup_id,
+                        entry.ttl,
+                        unicast_session,
+                        true,
+                    );
+                    unicast_session += 1;
+                    sd_socket.send_to(&ack, from).await?;
+                }
+            }
+
+            for &(service_id, endpoint) in &subscribers {
+                let payload: &[u8] = if service_id == EXPIRED_SERVICE_ID {
+                    b"from-expired"
+                } else {
+                    b"from-survivor"
+                };
+                let event = crate::helpers::SomeIpPacketBuilder::notification(
+                    service_id,
+                    STALE_TEST_EVENT_ID,
+                )
+                .payload(payload)
+                .build();
+                let _ = event_socket.send_to(&event, endpoint).await;
+            }
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = start_fixed_port_client(EXPIRY_CLIENT_PORT).await;
+        let eventgroup = recentip::EventgroupId::new(0x0001).unwrap();
+
+        let expired_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(EXPIRED_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("expiring service discovery timeout")
+        .expect("expiring service available");
+        let expired_sub =
+            tokio::time::timeout(Duration::from_secs(5), expired_proxy.subscribe(eventgroup))
+                .await
+                .expect("expiring service subscribe timeout")
+                .expect("expiring service subscribe binds the fixed port");
+
+        // Its offers stop after 1.5 s and their 1 s TTL runs out well before this.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        drop(expired_sub);
+        drop(expired_proxy);
+
+        let survivor_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(SURVIVOR_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("survivor discovery timeout")
+        .expect("survivor available");
+        let mut survivor_sub =
+            tokio::time::timeout(Duration::from_secs(5), survivor_proxy.subscribe(eventgroup))
+                .await
+                .expect("survivor subscribe timeout")
+                .expect("survivor subscribe on the fixed port");
+
+        let mut from_expired = 0_u32;
+        let mut from_survivor = 0_u32;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = survivor_sub.next().await {
+                match event.payload.as_ref() {
+                    b"from-expired" => from_expired += 1,
+                    b"from-survivor" => from_survivor += 1,
+                    other => panic!("unexpected payload {other:?}"),
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(
+            from_expired, 0,
+            "survivor subscription on fixed port {EXPIRY_CLIENT_PORT} received events of the \
+             TTL-expired service ({from_survivor} of its own)"
+        );
+        assert!(
+            from_survivor > 0,
+            "survivor subscription on fixed port {EXPIRY_CLIENT_PORT} received no event"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// Service whose two-eventgroup subscribe is ACKed for EG1 and NACKed for EG2.
+const PARTLY_REJECTED_SERVICE_ID: u16 = 0x663D;
+/// Service subscribed on the same fixed port after the rejection.
+const AFTER_REJECTION_SERVICE_ID: u16 = 0x663E;
+/// Fixed local port shared by both subscribe attempts of the partial-NACK test.
+const PARTIAL_NACK_CLIENT_PORT: u16 = 49640;
+
+/// A multi-eventgroup subscribe that is NACKed for one eventgroup fails as a
+/// whole, so the eventgroups the server ACKed must be stopped on the server:
+/// otherwise it keeps sending their events to the fixed port, and the next
+/// subscription bound to it receives them.
+#[test_log::test]
+fn udp_fixed_port_after_partly_nacked_subscribe_receives_only_own_service_events() {
+    use crate::wire_format::helpers::{ParsedSdOption, parse_sd_message};
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        // No latency jitter: reordered SD messages of the wire server (its ACKs are
+        // sent back to back) would look like a server reboot to the client.
+        .max_message_latency(Duration::from_millis(0))
+        .build();
+
+    sim.host("server", || async {
+        let server_ip = crate::helpers::ipv4(turmoil::lookup("server"));
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+        let event_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30491").await?;
+        let sd_multicast: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let mut multicast_session: u16 = 1;
+        let mut unicast_session: u16 = 1;
+        // (service_id, eventgroup_id, client endpoint) of every ACKed subscription.
+        let mut subscribers: Vec<(u16, u16, SocketAddr)> = Vec::new();
+        let mut buf = vec![0u8; 65535];
+
+        while started.elapsed() < Duration::from_secs(10) {
+            // One multicast SD message per 100 ms tick, alternating the services.
+            let service_id = if multicast_session % 2 == 0 {
+                PARTLY_REJECTED_SERVICE_ID
+            } else {
+                AFTER_REJECTION_SERVICE_ID
+            };
+            let offer = build_sd_offer(
+                service_id,
+                0x0001,
+                1,
+                0,
+                server_ip,
+                30491,
+                0x11, // UDP
+                3600,
+                multicast_session,
+                true,
+                false,
+            );
+            multicast_session += 1;
+            sd_socket.send_to(&offer, sd_multicast).await?;
+
+            let tick_end = tokio::time::Instant::now() + Duration::from_millis(100);
+            while let Ok(Ok((len, from))) =
+                tokio::time::timeout_at(tick_end, sd_socket.recv_from(&mut buf)).await
+            {
+                let Some((_header, sd)) = parse_sd_message(&buf[..len]) else {
+                    continue;
+                };
+                for entry in sd.subscribe_entries() {
+                    let Some(ParsedSdOption::Ipv4Endpoint { addr, port, .. }) =
+                        sd.option_at(entry.index_1st_option)
+                    else {
+                        continue;
+                    };
+                    let subscriber = (
+                        entry.service_id,
+                        entry.eventgroup_id,
+                        SocketAddr::from((*addr, *port)),
+                    );
+                    if entry.is_stop() {
+                        subscribers.retain(|s| *s != subscriber);
+                        continue;
+                    }
+                    // TTL 0 turns the SubscribeEventgroupAck entry into a NACK.
+                    let rejected =
+                        entry.service_id == PARTLY_REJECTED_SERVICE_ID && entry.eventgroup_id == 2;
+                    let ttl = if rejected { 0 } else { entry.ttl };
+                    if !rejected && !subscribers.contains(&subscriber) {
+                        subscribers.push(subscriber);
+                    }
+                    let reply = build_sd_subscribe_ack(
+                        entry.service_id,
+                        entry.instance_id,
+                        entry.major_version,
+                        entry.eventgroup_id,
+                        ttl,
+                        unicast_session,
+                        true,
+                    );
+                    unicast_session += 1;
+                    sd_socket.send_to(&reply, from).await?;
+                }
+            }
+
+            for &(service_id, _, endpoint) in &subscribers {
+                let payload: &[u8] = if service_id == PARTLY_REJECTED_SERVICE_ID {
+                    b"from-rejected"
+                } else {
+                    b"from-successor"
+                };
+                let event = crate::helpers::SomeIpPacketBuilder::notification(
+                    service_id,
+                    STALE_TEST_EVENT_ID,
+                )
+                .payload(payload)
+                .build();
+                let _ = event_socket.send_to(&event, endpoint).await;
+            }
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = start_fixed_port_client(PARTIAL_NACK_CLIENT_PORT).await;
+        let eventgroup_1 = recentip::EventgroupId::new(0x0001).unwrap();
+        let eventgroup_2 = recentip::EventgroupId::new(0x0002).unwrap();
+
+        let rejected_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(PARTLY_REJECTED_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("rejected service discovery timeout")
+        .expect("rejected service available");
+        let rejected = tokio::time::timeout(
+            Duration::from_secs(5),
+            rejected_proxy.subscribe(eventgroup_1).and(eventgroup_2),
+        )
+        .await
+        .expect("rejected subscribe timeout");
+        assert!(
+            matches!(rejected, Err(recentip::Error::SubscriptionRejected)),
+            "subscribe of EG1 + EG2 must fail on the NACK of EG2"
+        );
+        // Give the client's StopSubscribe for EG1 time to reach the server. Without
+        // that pause, a notification already in flight could still arrive on the
+        // rebound port, as after any unsubscribe. What must not happen is that the
+        // server keeps sending EG1's events for as long as its subscribe TTL lasts.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let successor_proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(AFTER_REJECTION_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("successor discovery timeout")
+        .expect("successor available");
+        let mut successor_sub = tokio::time::timeout(
+            Duration::from_secs(5),
+            successor_proxy.subscribe(eventgroup_1),
+        )
+        .await
+        .expect("successor subscribe timeout")
+        .expect("successor subscribe on the fixed port");
+
+        let mut from_rejected = 0_u32;
+        let mut from_successor = 0_u32;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = successor_sub.next().await {
+                match event.payload.as_ref() {
+                    b"from-rejected" => from_rejected += 1,
+                    b"from-successor" => from_successor += 1,
+                    other => panic!("unexpected payload {other:?}"),
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(
+            from_rejected, 0,
+            "successor subscription on fixed port {PARTIAL_NACK_CLIENT_PORT} received events of \
+             the rejected subscription's service ({from_successor} of its own)"
+        );
+        assert!(
+            from_successor > 0,
+            "successor subscription on fixed port {PARTIAL_NACK_CLIENT_PORT} received no event"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// Service subscribed twice to EG1 (the second time cancelled), then to EG2.
+const DOUBLE_SUBSCRIBE_SERVICE_ID: u16 = 0x663F;
+/// Fixed port of the live EG1 subscription.
+const DOUBLE_SUBSCRIBE_FIRST_PORT: u16 = 49641;
+/// Fixed port of the cancelled second EG1 subscription, later bound for EG2.
+const DOUBLE_SUBSCRIBE_SECOND_PORT: u16 = 49642;
+
+/// Dropping one of two subscriptions of the same eventgroup must stop the
+/// server sending to the dropped subscription's endpoint, although another
+/// subscription of that eventgroup (on another port) stays alive.
+///
+/// The second EG1 subscribe is never ACKed and gets cancelled, but the server
+/// keeps it (an ACK lost on the way). The EG2 subscription that later binds the
+/// same port must not receive EG1's events.
+#[test_log::test]
+fn udp_port_of_dropped_second_subscription_of_eventgroup_receives_only_own_events() {
+    use crate::wire_format::helpers::{ParsedSdOption, parse_sd_message};
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        // No latency jitter: reordered SD messages of the wire server (its ACKs are
+        // sent back to back) would look like a server reboot to the client.
+        .max_message_latency(Duration::from_millis(0))
+        .build();
+
+    sim.host("server", || async {
+        let server_ip = crate::helpers::ipv4(turmoil::lookup("server"));
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+        let event_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30491").await?;
+        let sd_multicast: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let mut multicast_session: u16 = 1;
+        let mut unicast_session: u16 = 1;
+        // (eventgroup_id, client endpoint) of every subscription, ACKed or not.
+        let mut subscribers: Vec<(u16, SocketAddr)> = Vec::new();
+        let mut buf = vec![0u8; 65535];
+
+        while started.elapsed() < Duration::from_secs(12) {
+            let offer = build_sd_offer(
+                DOUBLE_SUBSCRIBE_SERVICE_ID,
+                0x0001,
+                1,
+                0,
+                server_ip,
+                30491,
+                0x11, // UDP
+                3600,
+                multicast_session,
+                true,
+                false,
+            );
+            multicast_session += 1;
+            sd_socket.send_to(&offer, sd_multicast).await?;
+
+            let tick_end = tokio::time::Instant::now() + Duration::from_millis(100);
+            while let Ok(Ok((len, from))) =
+                tokio::time::timeout_at(tick_end, sd_socket.recv_from(&mut buf)).await
+            {
+                let Some((_header, sd)) = parse_sd_message(&buf[..len]) else {
+                    continue;
+                };
+                for entry in sd.subscribe_entries() {
+                    let Some(ParsedSdOption::Ipv4Endpoint { addr, port, .. }) =
+                        sd.option_at(entry.index_1st_option)
+                    else {
+                        continue;
+                    };
+                    let subscriber = (entry.eventgroup_id, SocketAddr::from((*addr, *port)));
+                    if entry.is_stop() {
+                        subscribers.retain(|s| *s != subscriber);
+                        continue;
+                    }
+                    if !subscribers.contains(&subscriber) {
+                        subscribers.push(subscriber);
+                    }
+                    // The ACK for the second EG1 subscription "gets lost".
+                    if entry.eventgroup_id == 1 && *port == DOUBLE_SUBSCRIBE_SECOND_PORT {
+                        continue;
+                    }
+                    let ack = build_sd_subscribe_ack(
+                        entry.service_id,
+                        entry.instance_id,
+                        entry.major_version,
+                        entry.eventgroup_id,
+                        entry.ttl,
+                        unicast_session,
+                        true,
+                    );
+                    unicast_session += 1;
+                    sd_socket.send_to(&ack, from).await?;
+                }
+            }
+
+            for &(eventgroup_id, endpoint) in &subscribers {
+                let (event_id, payload): (u16, &[u8]) = if eventgroup_id == 1 {
+                    (0x8001, b"eg1")
+                } else {
+                    (0x8002, b"eg2")
+                };
+                let event = crate::helpers::SomeIpPacketBuilder::notification(
+                    DOUBLE_SUBSCRIBE_SERVICE_ID,
+                    event_id,
+                )
+                .payload(payload)
+                .build();
+                let _ = event_socket.send_to(&event, endpoint).await;
+            }
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = crate::helpers::turmoil_builder("client")
+            .transport_policy(TransportPolicy::new(vec![
+                TransportPreference::udp().with_port(DOUBLE_SUBSCRIBE_FIRST_PORT),
+                TransportPreference::udp().with_port(DOUBLE_SUBSCRIBE_SECOND_PORT),
+            ]))
+            .start_turmoil()
+            .await
+            .unwrap();
+        let eventgroup_1 = recentip::EventgroupId::new(0x0001).unwrap();
+        let eventgroup_2 = recentip::EventgroupId::new(0x0002).unwrap();
+
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(DOUBLE_SUBSCRIBE_SERVICE_ID)
+                .instance(recentip::InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("discovery timeout")
+        .expect("service available");
+
+        // Live EG1 subscription on the first port.
+        let _first_eg1 =
+            tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup_1))
+                .await
+                .expect("first EG1 subscribe timeout")
+                .expect("first EG1 subscribe");
+        // Second EG1 subscription goes to the second port; its ACK never comes.
+        let cancelled =
+            tokio::time::timeout(Duration::from_secs(1), proxy.subscribe(eventgroup_1)).await;
+        assert!(
+            cancelled.is_err(),
+            "second EG1 subscribe must time out without an ACK"
+        );
+
+        // The first port is taken by EG1, so EG2 binds the second port again.
+        let mut eg2 = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup_2))
+            .await
+            .expect("EG2 subscribe timeout")
+            .expect("EG2 subscribe on the second port");
+
+        // Discard what was in flight before the server processed a StopSubscribe
+        // sent with this subscribe, then count.
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while eg2.next().await.is_some() {}
+        })
+        .await;
+        let mut eg1_events = 0_u32;
+        let mut eg2_events = 0_u32;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = eg2.next().await {
+                match event.payload.as_ref() {
+                    b"eg1" => eg1_events += 1,
+                    b"eg2" => eg2_events += 1,
+                    other => panic!("unexpected payload {other:?}"),
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(
+            eg1_events, 0,
+            "EG2 subscription on port {DOUBLE_SUBSCRIBE_SECOND_PORT} received EG1 events of \
+             the cancelled subscription ({eg2_events} of its own)"
+        );
+        assert!(
+            eg2_events > 0,
+            "EG2 subscription on port {DOUBLE_SUBSCRIBE_SECOND_PORT} received no event"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
