@@ -103,7 +103,7 @@ pub enum Action {
     /// Track a pending server response
     TrackServerResponse {
         context: PendingServerResponse,
-        receiver: tokio::sync::oneshot::Receiver<crate::error::Result<Bytes>>,
+        receiver: tokio::sync::oneshot::Receiver<super::command::ServerReply>,
     },
     ///Emit an SD event to all monitors
     EmitSdEvent { event: crate::SdEvent },

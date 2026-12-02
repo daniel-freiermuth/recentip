@@ -2,7 +2,8 @@
 
 use tokio::sync::oneshot;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::runtime::ServerReply;
 use crate::{ApplicationError, ClientInfo, EventgroupId, MethodId};
 
 /// Events received by an offered service
@@ -36,7 +37,7 @@ pub enum ServiceEvent {
 /// Responder for method calls - must be used to send a response.
 #[derive(Debug)]
 pub struct Responder {
-    pub(crate) response: Option<oneshot::Sender<Result<bytes::Bytes>>>,
+    pub(crate) response: Option<oneshot::Sender<ServerReply>>,
 }
 
 impl Responder {
@@ -49,7 +50,7 @@ impl Responder {
     /// Currently infallible, but returns `Result` for future extensibility.
     pub fn reply(mut self, payload: &[u8]) -> Result<()> {
         if let Some(tx) = self.response.take() {
-            let _ = tx.send(Ok(bytes::Bytes::copy_from_slice(payload)));
+            let _ = tx.send(ServerReply::Ok(bytes::Bytes::copy_from_slice(payload)));
         }
         Ok(())
     }
@@ -82,10 +83,7 @@ impl Responder {
     /// Currently infallible, but returns `Result` for future extensibility.
     pub fn reply_error(mut self, error: ApplicationError) -> Result<()> {
         if let Some(tx) = self.response.take() {
-            let _ = tx.send(Err(Error::Protocol(crate::error::ProtocolError {
-                message: format!("Application error: {error:?}"),
-                return_code: Some(error.return_code()),
-            })));
+            let _ = tx.send(ServerReply::Refused(error));
         }
         Ok(())
     }

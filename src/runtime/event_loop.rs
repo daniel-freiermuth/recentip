@@ -20,35 +20,31 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 
+use crate::OfferedEndpoints;
 use crate::config::{RuntimeConfig, Transport};
-use crate::error::{Error, Result};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
 use crate::runtime::ServiceAvailability;
 use crate::runtime::client::{handle_incoming_notification, handle_incoming_response};
 use crate::runtime::server::{handle_incoming_fire_forget, handle_incoming_request};
 use crate::runtime::{
-    Command, SequencedTeardown, TeardownCommand, client,
+    Command, SequencedTeardown, ServerReply, TeardownCommand, client,
     client_concurrent::handle_subscribe_tcp,
     sd::{
         Action, build_find_message, build_offer_message, handle_find_request, handle_offer,
         handle_stop_offer as handle_sd_stop_offer, handle_subscribe_ack, handle_subscribe_nack,
         handle_subscribe_request, handle_unsubscribe_request,
     },
-    server::{self, build_response},
+    server::{self, build_server_reply},
     state::{
-        PendingServerResponse, PendingSubscriptionKey, RpcMessage, RpcSendMessage,
-        RpcTransportSender, RuntimeState, SdChannel, ServiceKey,
+        PendingServerResponse, PendingSubscriptionKey, RpcMessage, RpcSendMessage, RuntimeState,
+        SdChannel, ServiceKey,
     },
 };
-use crate::tcp::{
-    ClientTcpMessage, ServerTcpMessage, TcpCleanupRequest, TcpConnectionPool,
-    ensure_fits_tcp_message,
-};
+use crate::tcp::{ClientTcpMessage, ServerTcpMessage, TcpCleanupRequest, TcpConnectionPool};
 use crate::wire::{
     Header, MessageType, SD_METHOD_ID, SD_SERVICE_ID, SdEntry, SdEntryType, SdMessage,
     validate_protocol_version,
 };
-use crate::{OfferedEndpoints, ReturnCode};
 
 // ============================================================================
 // SUBSCRIBE STATE UPDATE TYPES
@@ -111,9 +107,7 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
 
     // Track pending server responses
     let mut pending_responses: FuturesUnordered<
-        std::pin::Pin<
-            Box<dyn std::future::Future<Output = (PendingServerResponse, Result<Bytes>)> + Send>,
-        >,
+        std::pin::Pin<Box<dyn Future<Output = (PendingServerResponse, ServerReply)> + Send>>,
     > = FuturesUnordered::new();
 
     // Number of commands received from `cmd_rx`, and teardowns waiting for the
@@ -349,29 +343,8 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
 
                         // Drain all pending responses before exiting
                         // This ensures responses in flight are sent even after offerings are dropped
-                        while let Some((context, result)) = pending_responses.next().await {
-                            let response_data = match result {
-                                Ok(payload) => build_response(
-                                    context.service_id,
-                                    context.method_id,
-                                    context.client_id,
-                                    context.session_id,
-                                    context.interface_version,
-                                    ReturnCode::Ok,
-                                    &payload,
-                                    false,
-                                ),
-                                Err(_) => build_response(
-                                    context.service_id,
-                                    context.method_id,
-                                    context.client_id,
-                                    context.session_id,
-                                    context.interface_version,
-                                    ReturnCode::NotOk,
-                                    &[],
-                                    context.uses_exception,
-                                ),
-                            };
+                        while let Some((context, reply)) = pending_responses.next().await {
+                            let response_data = build_server_reply(&context, &reply);
 
                             // Send response via the captured RPC transport
                             if let Err(e) = context.rpc_transport.send(response_data, context.client_addr).await {
@@ -489,53 +462,8 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
             }
 
             // Handle completed server responses
-            Some((context, result)) = pending_responses.next() => {
-                // A reply too large for TCP would make the client close the
-                // connection (`next_tcp_frame`); answer E_NOT_OK instead so the
-                // call still completes.
-                let result = result.and_then(|payload| {
-                    if matches!(context.rpc_transport, RpcTransportSender::Tcp(_)) {
-                        ensure_fits_tcp_message(Header::SIZE.saturating_add(payload.len()))
-                            .inspect_err(|e| {
-                                tracing::error!(
-                                    "Replacing response to {} with E_NOT_OK: {}",
-                                    context.client_addr,
-                                    e
-                                );
-                            })?;
-                    }
-                    Ok(payload)
-                });
-                let response_data = match result {
-                    Ok(payload) => build_response(
-                        context.service_id,
-                        context.method_id,
-                        context.client_id,
-                        context.session_id,
-                        context.interface_version,
-                        ReturnCode::Ok,
-                        &payload,
-                        false, // uses_exception doesn't matter for OK responses
-                    ),
-                    Err(ref e) => {
-                        let return_code = match e {
-                            Error::Protocol(proto_err) => {
-                                proto_err.return_code.unwrap_or(ReturnCode::NotOk)
-                            }
-                            _ => ReturnCode::NotOk,
-                        };
-                        build_response(
-                            context.service_id,
-                            context.method_id,
-                            context.client_id,
-                            context.session_id,
-                            context.interface_version,
-                            return_code,
-                            &[],
-                            context.uses_exception,
-                        )
-                    }
-                };
+            Some((context, reply)) = pending_responses.next() => {
+                let response_data = build_server_reply(&context, &reply);
 
                 // Send response via the captured RPC transport
                 // This works even if the service offering has been dropped
@@ -611,9 +539,7 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
     state: &mut RuntimeState,
     action: Action,
     pending_responses: &mut FuturesUnordered<
-        std::pin::Pin<
-            Box<dyn std::future::Future<Output = (PendingServerResponse, Result<Bytes>)> + Send>,
-        >,
+        std::pin::Pin<Box<dyn Future<Output = (PendingServerResponse, ServerReply)> + Send>>,
     >,
     tcp_pool: &Arc<TcpConnectionPool<T>>,
 ) {
@@ -737,10 +663,12 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
         }
         Action::TrackServerResponse { context, receiver } => {
             let fut = Box::pin(async move {
-                let result = receiver
+                // Responder vanished without replying (e.g. its sender was dropped):
+                // answer with a generic E_NOT_OK so the client is not left hanging.
+                let reply = receiver
                     .await
-                    .unwrap_or_else(|_| Err(crate::error::Error::RuntimeShutdown));
-                (context, result)
+                    .unwrap_or(ServerReply::Refused(crate::ApplicationError::NotOk));
+                (context, reply)
             });
             pending_responses.push(fut);
         }
