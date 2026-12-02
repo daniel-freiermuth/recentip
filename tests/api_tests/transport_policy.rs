@@ -52,9 +52,11 @@
 //! | `sub_any_port_one_server_diff_service_shares_source_port` | 1 server, diff service IDs, same instance → client reuses one sub socket (same source port for both subscribes) |
 //! | `sub_any_port_same_service_diff_eventgroup_two_proxies` | 1 server, same svc, 2 proxies subscribe to diff eventgroups → dedicated sockets, different source ports |
 //! | `sub_any_port_same_service_diff_eventgroup_same_proxy` | 1 server, same svc, 1 proxy subscribes to diff eventgroups separately → dedicated sockets, different source ports |
+//! | `sub_any_port_drop_other_major_keeps_eventgroup_isolation` | 1 server, same svc+instance, v1/eg-1 + v2/eg-1 share the RPC socket, v1 sub dropped, then v2/eg-2 subscribed → v2/eg-2 still gets a dedicated socket, each v2 sub receives only its own eventgroup's events |
 //! | `sub_fixed_port_two_servers_diff_major_shares_socket` | 2 servers, same svc+instance, diff major → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_two_servers_diff_instance_shares_socket` | 2 servers, same svc, diff instance → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_one_server_diff_major_shares_socket` | 1 server, same svc+instance, diff major → both proxies request same explicit port, socket shared, both subscribes succeed |
+//! | `sub_fixed_port_drop_socket_owner_releases_port_shared_by_other_major` | 1 server, same svc+instance, v1/eg-1 binds fixed port, v2/eg-1 shares it, v1 sub dropped, v1/eg-1 re-subscribed on same port → re-binds the port and receives its events |
 //! | `sub_fixed_port_one_server_diff_instance_shares_socket` | 1 server, same svc, diff instance → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_one_server_diff_service_shares_socket` | 1 server, diff service IDs, same instance → both proxies request same explicit port, socket shared, both subscribes succeed |
 //! | `sub_fixed_port_same_service_two_proxies_fails` | same svc, 2 proxies both request same fixed port → second `subscribe()` fails (`AddrInUse`; socket can't be shared within same service) |
@@ -125,6 +127,8 @@ const SUB_MULTI_PORT_SAME_PROXY_SVC: u16 = 0x4032; // sub multi-port policy: sam
 const SUB_TCP_DIFF_SVC_SHARES_CONN_A: u16 = 0x4033; // TCP sub port reuse: service A, same server TCP port as B, client conn shared
 const SUB_TCP_DIFF_SVC_SHARES_CONN_B: u16 = 0x4034; // TCP sub port reuse: service B, same server TCP port as A, client conn shared
 const FF_TRANSPORT_REPORT_SVC: u16 = 0x4035; // fire-and-forget: server sees actual client transport
+const SUB_ANY_DROP_OTHER_MAJOR_SVC: u16 = 0x4036; // sub any-port: dropping the v1 sub must not release the socket v2 still uses
+const SUB_FIXED_DROP_OWNER_OTHER_MAJOR_SVC: u16 = 0x4037; // sub fixed-port: dropping the socket owner releases the port though another major shares it
 const SVC_VERSION: (u8, u32) = (1, 0);
 
 // -----------------------------------------------------------------------
@@ -4420,6 +4424,163 @@ fn sub_any_port_same_service_diff_eventgroup_same_proxy() {
 }
 
 // -----------------------------------------------------------------------
+// sub_any_port_drop_other_major_keeps_eventgroup_isolation
+// -----------------------------------------------------------------------
+
+/// Collects the event IDs a subscription receives until it stays silent for 3 s.
+async fn drain_event_ids(mut subscription: Subscription) -> Vec<u16> {
+    let mut ids = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_secs(3), subscription.next()).await
+    {
+        ids.push(event.event_id.value());
+    }
+    ids
+}
+
+/// One server offers the same service ID and instance ID under major 1 and
+/// major 2. The client subscribes to v1/eg-1 and v2/eg-1 — the first
+/// subscription of each major version, so both share the client's RPC socket
+/// — drops the v1 subscription, and then subscribes to v2/eg-2.
+///
+/// v2/eg-1 still listens on the shared socket, so v2/eg-2 must get a
+/// dedicated socket. Notifications carry no eventgroup ID: on a shared socket
+/// each v2 subscription would also receive the other eventgroup's events.
+#[test_log::test]
+fn sub_any_port_drop_other_major_keeps_eventgroup_isolation() {
+    const EG1_EVENT: u16 = 0x8001;
+    const EG2_EVENT: u16 = 0x8002;
+    const NOTIFICATIONS: usize = 3;
+
+    let received_eg1: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_eg2: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_eg1 = Arc::clone(&received_eg1);
+    let sink_eg2 = Arc::clone(&received_eg2);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let _offering_v1 = runtime
+            .offer(SUB_ANY_DROP_OTHER_MAJOR_SVC, InstanceId::Id(1))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let mut offering_v2 = runtime
+            .offer(SUB_ANY_DROP_OTHER_MAJOR_SVC, InstanceId::Id(1))
+            .version(2, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        let eg1 = EventgroupId::new(1).unwrap();
+        let eg2 = EventgroupId::new(2).unwrap();
+        let event_eg1 = offering_v2
+            .event(EventId::new(EG1_EVENT).unwrap())
+            .eventgroup(eg1)
+            .create()
+            .await
+            .unwrap();
+        let event_eg2 = offering_v2
+            .event(EventId::new(EG2_EVENT).unwrap())
+            .eventgroup(eg2)
+            .create()
+            .await
+            .unwrap();
+
+        // Notify only once both v2 eventgroups have a subscriber.
+        let (mut subscribed_eg1, mut subscribed_eg2) = (false, false);
+        while !(subscribed_eg1 && subscribed_eg2) {
+            if let Some(ServiceEvent::Subscribe { eventgroup, .. }) = offering_v2.next().await {
+                subscribed_eg1 |= eventgroup == eg1;
+                subscribed_eg2 |= eventgroup == eg2;
+            }
+        }
+
+        for i in 0..NOTIFICATIONS {
+            let payload = [u8::try_from(i).unwrap()];
+            event_eg1.notify(&payload).await.unwrap();
+            event_eg2.notify(&payload).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let proxy_v1 = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(SUB_ANY_DROP_OTHER_MAJOR_SVC)
+                .instance(InstanceId::Id(1))
+                .major_version(1u8),
+        )
+        .await
+        .expect("discovery major-1 timeout")
+        .expect("discovery major-1 failed");
+        let proxy_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(SUB_ANY_DROP_OTHER_MAJOR_SVC)
+                .instance(InstanceId::Id(1))
+                .major_version(2u8),
+        )
+        .await
+        .expect("discovery major-2 timeout")
+        .expect("discovery major-2 failed");
+
+        let eg1 = EventgroupId::new(1).unwrap();
+        let eg2 = EventgroupId::new(2).unwrap();
+
+        let sub_v1 = tokio::time::timeout(Duration::from_secs(5), proxy_v1.subscribe(eg1))
+            .await
+            .expect("subscribe major-1 eg-1 timeout")
+            .expect("subscribe major-1 eg-1 failed");
+        let sub_v2_eg1 = tokio::time::timeout(Duration::from_secs(5), proxy_v2.subscribe(eg1))
+            .await
+            .expect("subscribe major-2 eg-1 timeout")
+            .expect("subscribe major-2 eg-1 failed");
+
+        // The unsubscribe is queued on the command channel ahead of the next subscribe.
+        drop(sub_v1);
+
+        let sub_v2_eg2 = tokio::time::timeout(Duration::from_secs(5), proxy_v2.subscribe(eg2))
+            .await
+            .expect("subscribe major-2 eg-2 timeout")
+            .expect("subscribe major-2 eg-2 failed");
+
+        let (ids_eg1, ids_eg2) =
+            tokio::join!(drain_event_ids(sub_v2_eg1), drain_event_ids(sub_v2_eg2));
+        *sink_eg1.lock().unwrap() = ids_eg1;
+        *sink_eg2.lock().unwrap() = ids_eg2;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let ids_eg1 = received_eg1.lock().unwrap().clone();
+    let ids_eg2 = received_eg2.lock().unwrap().clone();
+    assert_eq!(
+        ids_eg1,
+        vec![EG1_EVENT; NOTIFICATIONS],
+        "v2/eg-1 subscription must receive exactly the eg-1 events; got {ids_eg1:04x?}"
+    );
+    assert_eq!(
+        ids_eg2,
+        vec![EG2_EVENT; NOTIFICATIONS],
+        "v2/eg-2 subscription must receive exactly the eg-2 events; got {ids_eg2:04x?}"
+    );
+}
+
+// -----------------------------------------------------------------------
 // sub_fixed_port_two_servers_diff_major_shares_socket
 // -----------------------------------------------------------------------
 
@@ -4815,6 +4976,133 @@ fn sub_fixed_port_one_server_diff_major_shares_socket() {
         a2.port(),
         SHARED_PORT,
         "must see client port {SHARED_PORT} for major-2, got {a2}"
+    );
+}
+
+// -----------------------------------------------------------------------
+// sub_fixed_port_drop_socket_owner_releases_port_shared_by_other_major
+// -----------------------------------------------------------------------
+
+/// One server offers the same service ID and instance ID at major 1 and
+/// major 2. With one fixed source port, v1/eg-1 binds a dedicated socket on it
+/// and v2/eg-1 shares that socket. The v1 subscription is dropped, which closes
+/// the socket, and v1/eg-1 is subscribed again on the same port.
+///
+/// The port must not stay registered as bound just because v2 still lists it:
+/// the re-subscription has to bind a new socket and receive its events.
+#[test_log::test]
+fn sub_fixed_port_drop_socket_owner_releases_port_shared_by_other_major() {
+    use recentip::config::TransportPreference;
+
+    const SHARED_PORT: u16 = 49650;
+    const V1_EVENT: u16 = 0x8001;
+    const NOTIFICATIONS: usize = 3;
+
+    let received: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let mut offering_v1 = runtime
+            .offer(SUB_FIXED_DROP_OWNER_OTHER_MAJOR_SVC, InstanceId::Id(1))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let _offering_v2 = runtime
+            .offer(SUB_FIXED_DROP_OWNER_OTHER_MAJOR_SVC, InstanceId::Id(1))
+            .version(2, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let event = offering_v1
+            .event(EventId::new(V1_EVENT).unwrap())
+            .eventgroup(EventgroupId::new(1).unwrap())
+            .create()
+            .await
+            .unwrap();
+
+        // Notify only after the re-subscription: the second v1 Subscribe.
+        let mut subscribes = 0;
+        while subscribes < 2 {
+            if let Some(ServiceEvent::Subscribe { .. }) = offering_v1.next().await {
+                subscribes += 1;
+            }
+        }
+
+        for i in 0..NOTIFICATIONS {
+            event.notify(&[u8::try_from(i).unwrap()]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let policy = TransportPolicy::new(vec![TransportPreference::udp().with_port(SHARED_PORT)]);
+
+        let proxy_v1 = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(SUB_FIXED_DROP_OWNER_OTHER_MAJOR_SVC)
+                .instance(InstanceId::Id(1))
+                .major_version(1u8),
+        )
+        .await
+        .expect("discovery major-1 timeout")
+        .expect("discovery major-1 failed")
+        .with_transport_policy(policy.clone());
+        let proxy_v2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(SUB_FIXED_DROP_OWNER_OTHER_MAJOR_SVC)
+                .instance(InstanceId::Id(1))
+                .major_version(2u8),
+        )
+        .await
+        .expect("discovery major-2 timeout")
+        .expect("discovery major-2 failed")
+        .with_transport_policy(policy);
+
+        let eg1 = EventgroupId::new(1).unwrap();
+
+        let sub_v1 = tokio::time::timeout(Duration::from_secs(5), proxy_v1.subscribe(eg1))
+            .await
+            .expect("subscribe major-1 timeout")
+            .expect("subscribe major-1 failed");
+        let _sub_v2 = tokio::time::timeout(Duration::from_secs(5), proxy_v2.subscribe(eg1))
+            .await
+            .expect("subscribe major-2 timeout")
+            .expect("subscribe major-2 failed");
+
+        // Closes the dedicated socket v1 bound on SHARED_PORT.
+        drop(sub_v1);
+
+        let resubscribed_v1 = tokio::time::timeout(Duration::from_secs(5), proxy_v1.subscribe(eg1))
+            .await
+            .expect("re-subscribe major-1 timeout")
+            .expect("re-subscribe major-1 failed");
+
+        *sink.lock().unwrap() = drain_event_ids(resubscribed_v1).await;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let ids = received.lock().unwrap().clone();
+    assert_eq!(
+        ids,
+        vec![V1_EVENT; NOTIFICATIONS],
+        "re-subscribed major-1 subscription must receive its events; got {ids:04x?}"
     );
 }
 
