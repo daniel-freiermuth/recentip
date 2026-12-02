@@ -15,7 +15,6 @@ use crate::client_behavior::helpers::{
 
 use super::helpers::*;
 use crate::covers;
-use crate::helpers::DEFAULT_SD_MULTICAST;
 
 /// feat_req_someipsd_576: SubscribeEventgroup entry type is 0x06
 ///
@@ -280,11 +279,9 @@ fn subscription_max_ttl_doesnt_expire() {
     sim.host("server", || async {
         tokio::time::sleep(Duration::from_secs(2 * TICK_SECS as u64)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("server")
             .cyclic_offer_delay(CYCLIC_OFFER_DELAY as u64 * 1000)
             .offer_ttl(OFFER_TTL)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
             .start_turmoil()
             .await
             .unwrap();

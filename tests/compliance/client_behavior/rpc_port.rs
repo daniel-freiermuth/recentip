@@ -19,7 +19,6 @@ use super::helpers::{
     TEST_SERVICE_ID, build_sd_offer, build_sd_offer_tcp_only, build_sd_subscribe_ack, covers,
     parse_sd_message,
 };
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::prelude::*;
 
 use std::net::SocketAddr;
@@ -342,10 +341,8 @@ fn tcp_connection_established_before_subscribe_767() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(recentip::Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();

@@ -23,7 +23,6 @@ use super::helpers::{
     TEST_SERVICE_ID, TEST_SERVICE_VERSION, build_sd_subscribe_ack,
     build_sd_subscribe_with_udp_endpoint, covers, parse_sd_flags, parse_sd_message,
 };
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::prelude::*;
 use tokio::sync::Barrier;
 
@@ -4755,9 +4754,7 @@ fn client_closes_tcp_on_server_reboot_flag_0_to_1() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -5127,9 +5124,7 @@ fn client_keeps_tcp_on_normal_session_wraparound() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
@@ -5402,9 +5397,7 @@ fn client_closes_tcp_on_server_session_regression() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
             .start_turmoil()
             .await
