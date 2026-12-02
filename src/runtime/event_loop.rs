@@ -1576,8 +1576,16 @@ fn handle_periodic(state: &mut RuntimeState) -> Option<Vec<Action>> {
     let mut expired_tcp_endpoints: Vec<SocketAddrV4> = Vec::new();
     for key in expired_discovered {
         if let Some((_, service)) = state.discovered.remove(&key) {
-            // Also clear any cached subscriptions to this service since it's no longer available
-            state.subscriptions.remove(&key);
+            // Also clear any cached subscriptions to this service since it's no longer
+            // available, telling the server (which may still run) to stop sending.
+            if let Some(subscriptions) = state.subscriptions.remove(&key) {
+                client::stop_removed_udp_subscriptions(
+                    state,
+                    key,
+                    &subscriptions,
+                    service.sd_endpoint,
+                );
+            }
 
             if let OfferedEndpoints::TcpOnly(tcp) | OfferedEndpoints::Both { tcp, .. } =
                 service.offered_endpoints

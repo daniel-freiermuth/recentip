@@ -1014,6 +1014,72 @@ impl RuntimeState {
         }
     }
 
+    /// Stop waiting for the ACK of `subscription_id` for `eventgroup_id`.
+    ///
+    /// Removes its pending entry (and its [`AwaitingAck`] tracking), so a
+    /// later subscription of the same eventgroup becomes first waiter and sends its
+    /// own Subscribe instead of relying on the ACK of a Subscribe that a following
+    /// StopSubscribe has already cancelled on the server.
+    pub(crate) fn forget_pending_subscription(
+        &mut self,
+        key: ServiceKey,
+        subscription_id: u64,
+        eventgroup_id: u16,
+    ) {
+        let pending_key = PendingSubscriptionKey {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major_version: key.major_version,
+            eventgroup_id,
+        };
+        if let Some(pending_list) = self.pending_subscriptions.get_mut(&pending_key) {
+            pending_list.retain(|&id| id != subscription_id);
+            if pending_list.is_empty() {
+                self.pending_subscriptions.remove(&pending_key);
+            }
+        }
+        self.awaiting_ack.remove(&AwaitingAckKey {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major_version: key.major_version,
+            subscription_id,
+        });
+    }
+
+    /// Forget subscription endpoints that no UDP [`ClientSubscription`] uses any more.
+    ///
+    /// Only `handle_unsubscribe` unregisters ports: a NACK, StopOffer, peer reboot or
+    /// TTL expiry removes the subscription state without it. Its dedicated socket then
+    /// closes with the last [`DedicatedSocketLease`], so reusing such a port would
+    /// advertise an endpoint nothing listens on: drop it before any endpoint selection.
+    /// The shared client RPC endpoint is always bound.
+    ///
+    /// Only the [`ClientSubscription`]s served by a dedicated socket hold its lease, and
+    /// each of them references the socket's port, so every port with a running socket
+    /// is kept. A referenced port is kept even if its socket closed: the server still
+    /// sends that subscription's events there, so a fresh socket bound on it would
+    /// receive another service's events. Callers unsubscribe abandoned subscriptions
+    /// first (see `handle_subscribe_udp`).
+    ///
+    /// Every path that removes subscription state without `handle_unsubscribe` must
+    /// leave a server that no longer sends to the port: a peer reboot leaves it no
+    /// subscription, nor does the NACKed eventgroup, after StopOffer it deleted them
+    /// (`feat_req_someipsd_830`), and the client sends StopSubscribe for the other
+    /// eventgroups of a NACKed multi-eventgroup subscription and on offer TTL expiry
+    /// (`stop_removed_udp_subscriptions`).
+    pub(crate) fn prune_closed_subscription_endpoints(&mut self) {
+        let rpc_port = self.client_rpc_endpoint.port();
+        let subscribed_ports: HashSet<u16> = self
+            .subscriptions
+            .values()
+            .flatten()
+            .filter(|sub| sub.transport == Transport::Udp)
+            .map(|sub| sub.local_endpoint.port())
+            .collect();
+        self.subscription_endpoint_usage
+            .retain(|port, _| *port == rpc_port || subscribed_ports.contains(port));
+    }
+
     /// Record client subscription state and track pending subscriptions.
     ///
     /// This is the shared core of every subscribe path (UDP inline, TCP concurrent):
