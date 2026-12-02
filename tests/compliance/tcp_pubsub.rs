@@ -28,13 +28,13 @@ use crate::client_behavior::helpers::{
     build_sd_offer_tcp_only, build_sd_subscribe_ack_with_session, parse_sd_message,
 };
 use recentip::Transport;
-use recentip::wire::SdEntryType;
+use recentip::wire::{Header, MessageType, SdEntryType};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::helpers::configure_tracing;
 
@@ -1976,37 +1976,45 @@ fn tcp_dropping_subscription_keeps_connection_until_in_flight_call_is_answered()
 
 const WIRE_SERVICE_ID: u16 = 0x2348;
 const WIRE_TCP_PORT: u16 = 30509;
+const WIRE_SERVICE_B_ID: u16 = 0x2349;
+const WIRE_TCP_PORT_B: u16 = 30510;
+
+/// [`WIRE_SERVICE_ID`] on [`WIRE_TCP_PORT`], for [`spawn_wire_tcp_server`].
+const WIRE_SERVICE: &[(u16, u16); 1] = &[(WIRE_SERVICE_ID, WIRE_TCP_PORT)];
 
 /// Wire-level server for the dedicated-connection lifecycle tests.
 ///
-/// Offers [`WIRE_SERVICE_ID`] over TCP once, with `offer_ttl`, and answers every
-/// SubscribeEventgroup with an ACK, or with a NACK if `nack`. Returns the number
-/// of client TCP connections currently open to it.
-fn spawn_wire_tcp_server(
+/// Offers every `(service ID, TCP port)` of `services` once, with `offer_ttl`,
+/// answers every SubscribeEventgroup with an ACK, or with a NACK if `nack`, and
+/// every Request with an empty Response. Returns, per service, the number of
+/// client TCP connections currently open to its port.
+fn spawn_wire_tcp_server<const N: usize>(
     sim: &mut turmoil::Sim<'_>,
+    services: &'static [(u16, u16); N],
     offer_ttl: u32,
     nack: bool,
-) -> Arc<AtomicUsize> {
-    let open = Arc::new(AtomicUsize::new(0));
-    let open_server = Arc::clone(&open);
+) -> [Arc<AtomicUsize>; N] {
+    let open: [_; N] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+    let open_server = open.clone();
     sim.host("wire_server", move || {
-        let open = Arc::clone(&open_server);
+        let open = open_server.clone();
         async move {
             let my_ip: Ipv4Addr = turmoil::lookup("wire_server").to_string().parse().unwrap();
 
-            let tcp_listener =
-                turmoil::net::TcpListener::bind(format!("0.0.0.0:{WIRE_TCP_PORT}")).await?;
-            tokio::spawn(async move {
-                while let Ok((mut stream, _)) = tcp_listener.accept().await {
-                    open.fetch_add(1, Ordering::SeqCst);
-                    let open = Arc::clone(&open);
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 1024];
-                        while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
-                        open.fetch_sub(1, Ordering::SeqCst);
-                    });
-                }
-            });
+            for (&(_, port), open) in services.iter().zip(open) {
+                let tcp_listener =
+                    turmoil::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = tcp_listener.accept().await {
+                        open.fetch_add(1, Ordering::SeqCst);
+                        let open = Arc::clone(&open);
+                        tokio::spawn(async move {
+                            answer_wire_requests(stream).await;
+                            open.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
 
             let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
             sd_socket
@@ -2014,7 +2022,8 @@ fn spawn_wire_tcp_server(
             let sd_multicast: SocketAddr = "239.255.0.1:30490".parse().unwrap();
 
             let mut buf = [0u8; 65535];
-            let mut offered = false;
+            let mut offered = HashSet::new();
+            let mut next_multicast_session_id = 1u16;
             let mut next_unicast_session_id = 1u16;
             loop {
                 let (len, from) = sd_socket.recv_from(&mut buf).await?;
@@ -2022,29 +2031,30 @@ fn spawn_wire_tcp_server(
                     continue;
                 };
                 for entry in &sd_msg.entries {
-                    if entry.service_id != WIRE_SERVICE_ID {
+                    let Some(&(_, port)) = services.iter().find(|(id, _)| *id == entry.service_id)
+                    else {
                         continue;
-                    }
+                    };
                     match entry.entry_type {
-                        SdEntryType::FindService if !offered => {
+                        SdEntryType::FindService if offered.insert(entry.service_id) => {
                             let offer = build_sd_offer_tcp_only(
-                                WIRE_SERVICE_ID,
+                                entry.service_id,
                                 0x0001,
                                 1,
                                 0,
                                 my_ip,
-                                WIRE_TCP_PORT,
+                                port,
                                 offer_ttl,
-                                1,
+                                next_multicast_session_id,
                                 true,
                                 false,
                             );
+                            next_multicast_session_id += 1;
                             sd_socket.send_to(&offer, sd_multicast).await?;
-                            offered = true;
                         }
                         SdEntryType::SubscribeEventgroup if entry.ttl > 0 => {
                             let reply = build_sd_subscribe_ack_with_session(
-                                WIRE_SERVICE_ID,
+                                entry.service_id,
                                 entry.instance_id,
                                 entry.major_version,
                                 entry.eventgroup_id,
@@ -2061,6 +2071,34 @@ fn spawn_wire_tcp_server(
         }
     });
     open
+}
+
+/// Read SOME/IP messages off a client connection until it closes, answering
+/// every Request with an empty Response.
+async fn answer_wire_requests(mut stream: turmoil::net::TcpStream) {
+    let mut header_bytes = [0u8; Header::SIZE];
+    while stream.read_exact(&mut header_bytes).await.is_ok() {
+        let Some(header) = Header::parse(&mut &header_bytes[..]) else {
+            return;
+        };
+        let mut payload = vec![0u8; header.length.saturating_sub(8) as usize];
+        if stream.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        if header.message_type == MessageType::Request {
+            let response = Header {
+                length: 8,
+                message_type: MessageType::Response,
+                return_code: recentip::ReturnCode::Ok,
+                ..header
+            };
+            let mut response_bytes = Vec::with_capacity(Header::SIZE);
+            response.serialize(&mut response_bytes);
+            if stream.write_all(&response_bytes).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// Start a TCP-preferring client runtime and discover [`WIRE_SERVICE_ID`].
@@ -2094,7 +2132,7 @@ fn tcp_nacked_subscriptions_do_not_leave_connections_open() {
         .simulation_duration(Duration::from_secs(30))
         .build();
 
-    let open = spawn_wire_tcp_server(&mut sim, 0xFF_FFFF, true);
+    let [open] = spawn_wire_tcp_server(&mut sim, WIRE_SERVICE, 0xFF_FFFF, true);
 
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2141,7 +2179,7 @@ fn tcp_subscription_removed_by_offer_expiry_does_not_leave_connection_open() {
         .build();
 
     // Offered once with a 2 s TTL and never renewed.
-    let open = spawn_wire_tcp_server(&mut sim, 2, false);
+    let [open] = spawn_wire_tcp_server(&mut sim, WIRE_SERVICE, 2, false);
 
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2171,5 +2209,128 @@ fn tcp_subscription_removed_by_offer_expiry_does_not_leave_connection_open() {
         open_at_end.load(Ordering::SeqCst),
         0,
         "no TCP connection may stay open once the subscription expired with the offer"
+    );
+}
+
+/// The connection of a dropped subscription that carried calls must close once
+/// they are answered.
+///
+/// Calls travel on the dedicated subscription connection (it is the only one
+/// to the server), so the connection task tracks them; a call it fails to
+/// match with its response would keep the connection open forever.
+#[test_log::test]
+fn tcp_dropped_subscription_connection_closes_once_its_calls_are_answered() {
+    covers!(feat_req_someip_644, feat_req_someipsd_767);
+
+    let open_counts = Arc::new(Mutex::new(None));
+    let open_counts_clone = Arc::clone(&open_counts);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    let [open] = spawn_wire_tcp_server(&mut sim, WIRE_SERVICE, 0xFF_FFFF, false);
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_runtime, proxy) = discover_wire_service().await;
+
+        let subscription = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.subscribe(EventgroupId::new(0x0001).unwrap()),
+        )
+        .await
+        .expect("Subscribe timeout")
+        .expect("Subscribe should be ACKed");
+
+        // Several calls, so that each one is matched by its own (client ID,
+        // session ID) rather than by a coincidentally equal one.
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                proxy.call(MethodId::new(0x0001).unwrap(), b"ping"),
+            )
+            .await
+            .expect("Call timeout")
+            .expect("Call should be answered");
+        }
+        let open_before_drop = open.load(Ordering::SeqCst);
+
+        drop(subscription);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        *open_counts_clone.lock().unwrap() = Some((open_before_drop, open.load(Ordering::SeqCst)));
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    assert_eq!(
+        *open_counts.lock().unwrap(),
+        Some((1, 0)),
+        "(open before, open after the drop): the calls must use the subscription's \
+         connection, which must close once it carries no unanswered call"
+    );
+}
+
+/// Connection keys are counted per service, so the first subscriptions of two
+/// services offered on different server ports both use `conn_key` 1, on two
+/// connections. Dropping one of them must close its own connection and leave
+/// the other service's connection open.
+#[test_log::test]
+fn tcp_dropping_subscription_closes_only_its_own_connection_when_conn_keys_coincide() {
+    covers!(feat_req_someipsd_767);
+
+    let open_counts = Arc::new(Mutex::new(None));
+    let open_counts_clone = Arc::clone(&open_counts);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    let [open_a, open_b] = spawn_wire_tcp_server(
+        &mut sim,
+        &[
+            (WIRE_SERVICE_ID, WIRE_TCP_PORT),
+            (WIRE_SERVICE_B_ID, WIRE_TCP_PORT_B),
+        ],
+        0xFF_FFFF,
+        false,
+    );
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (runtime, proxy_a) = discover_wire_service().await;
+        let proxy_b = crate::helpers::discover(runtime.find(WIRE_SERVICE_B_ID)).await;
+
+        let mut subscriptions = Vec::new();
+        for proxy in [&proxy_a, &proxy_b] {
+            subscriptions.push(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    proxy.subscribe(EventgroupId::new(0x0001).unwrap()),
+                )
+                .await
+                .expect("Subscribe timeout")
+                .expect("Subscribe should be ACKed"),
+            );
+        }
+        let open_before_drop = (open_a.load(Ordering::SeqCst), open_b.load(Ordering::SeqCst));
+
+        let _subscription_b = subscriptions.pop();
+        drop(subscriptions);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        *open_counts_clone.lock().unwrap() = Some((
+            open_before_drop,
+            (open_a.load(Ordering::SeqCst), open_b.load(Ordering::SeqCst)),
+        ));
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    assert_eq!(
+        *open_counts.lock().unwrap(),
+        Some(((1, 1), (0, 1))),
+        "((A, B) open before, (A, B) open after dropping A's subscription)"
     );
 }
