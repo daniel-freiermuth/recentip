@@ -85,6 +85,40 @@ fn test_offer_service() {
     sim.run().unwrap();
 }
 
+/// feat_req_someip_579: Instance IDs 0x0000 and 0xFFFF shall not be used for a
+/// service instance, so offering one must fail instead of being announced.
+#[test_log::test]
+fn test_offer_reserved_instance_id_rejected() {
+    let mut sim = turmoil::Builder::new().build();
+
+    sim.client("server", async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        for instance in [
+            InstanceId::Any,
+            InstanceId::Id(0x0000),
+            InstanceId::Id(0xFFFF),
+        ] {
+            let result = runtime
+                .offer(TEST_SERVICE_ID, instance)
+                .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+                .udp()
+                .start()
+                .await;
+
+            assert!(
+                matches!(result, Err(recentip::Error::Config(_))),
+                "Offering reserved instance {instance:?} must fail with a config error, got {:?}",
+                result.as_ref().map(|_| ())
+            );
+        }
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 #[test_log::test]
 fn test_instance_id() {
     // Test InstanceId::Any
