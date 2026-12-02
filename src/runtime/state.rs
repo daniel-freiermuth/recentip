@@ -1258,6 +1258,92 @@ mod tests {
         );
     }
 
+    /// The endpoint registry tracks (`service_id`, `instance_id`) without the major
+    /// version. Dropping the last major-1 subscription on a port must keep the port
+    /// registered while a major-2 subscription of the same instance still uses it;
+    /// otherwise the next major-2 subscription to another eventgroup reuses the port
+    /// and both major-2 subscriptions receive each other's events.
+    #[test_log::test]
+    fn unsubscribing_one_major_version_keeps_endpoint_of_another() {
+        let mut state = test_state();
+        let _response_rx = record(&mut state, &[0x0010]);
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (response_tx, _other_major_response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            ServiceKey {
+                major_version: 2,
+                ..SUB_KEY
+            },
+            8,
+            &[0x0010],
+            &events_tx,
+            response_tx,
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, SUB_PORT),
+            false,
+            0,
+            Transport::Udp,
+        );
+        state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
+
+        unsubscribe(&mut state, 0x0010);
+
+        assert!(
+            state
+                .subscription_endpoint_usage
+                .get(&SUB_PORT)
+                .is_some_and(|users| users.contains(&(SUB_KEY.service_id, SUB_KEY.instance_id))),
+            "port must stay registered while the major-2 subscription still uses it"
+        );
+    }
+
+    /// A dedicated socket closes with the subscription that bound it. Dropping
+    /// that subscription must release the port even though a subscription of
+    /// another major version still shares it; otherwise a later fixed-port
+    /// subscription would "reuse" a port on which no socket is bound.
+    #[test_log::test]
+    fn unsubscribing_dedicated_socket_owner_releases_port_shared_by_other_major() {
+        let mut state = test_state();
+        let port_endpoint = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, SUB_PORT);
+        let (owner_events_tx, _owner_events_rx) = mpsc::channel(1);
+        let (owner_response_tx, _owner_response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            SUB_KEY,
+            7,
+            &[0x0010],
+            &owner_events_tx,
+            owner_response_tx,
+            port_endpoint,
+            true,
+            0,
+            Transport::Udp,
+        );
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (response_tx, _other_major_response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            ServiceKey {
+                major_version: 2,
+                ..SUB_KEY
+            },
+            8,
+            &[0x0010],
+            &events_tx,
+            response_tx,
+            port_endpoint,
+            false,
+            0,
+            Transport::Udp,
+        );
+        state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
+
+        unsubscribe(&mut state, 0x0010);
+
+        assert_eq!(
+            state.find_existing_port_for_spec(PortSpec::Fixed(SUB_PORT)),
+            None,
+            "port must be released once the subscription owning its socket is dropped"
+        );
+    }
+
     // ------------------------------------------------------------------------
     // Reboot detection state machine (feat_req_someipsd_764 / _871 / _872)
     // ------------------------------------------------------------------------

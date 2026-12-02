@@ -771,7 +771,7 @@ pub fn handle_unsubscribe(
     let key = ServiceKey::new(service_id, instance_id, major_version);
 
     // First, gather info we need while holding an immutable borrow, then modify
-    let (removed_endpoint, remaining_for_eventgroup, port_still_in_use, transport) = {
+    let (removed_endpoint, remaining_for_eventgroup, transport, owned_dedicated_socket) = {
         let Some(subs) = state.subscriptions.get_mut(&key) else {
             tracing::warn!(
                 "Unsubscribe for unknown service sub_id {} on {:04x}:{:04x} v{} eventgroup {:04x}",
@@ -788,23 +788,18 @@ pub fn handle_unsubscribe(
         // Note: A multi-eventgroup subscription has multiple entries (one per eventgroup),
         // all sharing the same subscription_id but with different eventgroup_ids.
         // We need to find and remove only the entry for this specific eventgroup.
-        let endpoint_transport = subs
+        let removed = subs
             .iter()
             .find(|s| s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id)
-            .map(|s| (s.local_endpoint, s.transport));
+            .map(|s| (s.local_endpoint, s.transport, s.has_dedicated_socket));
 
-        let removed_endpoint = endpoint_transport.map(|(endpoint, _transport)| endpoint);
-        let transport = endpoint_transport.map(|(_, transport)| transport);
+        let removed_endpoint = removed.map(|(endpoint, _, _)| endpoint);
+        let transport = removed.map(|(_, transport, _)| transport);
+        let owned_dedicated_socket = removed.is_some_and(|(_, _, dedicated)| dedicated);
 
         // Remove only the entry for this specific eventgroup (not all entries with this subscription_id)
         subs.retain(|s| {
             !(s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id)
-        });
-
-        // Check if this specific port is still used by any remaining subscription for this service
-        let port_still_in_use = removed_endpoint.is_none_or(|endpoint| {
-            subs.iter()
-                .any(|s| s.local_endpoint.port() == endpoint.port())
         });
 
         // Count remaining subscriptions for this eventgroup
@@ -816,10 +811,31 @@ pub fn handle_unsubscribe(
         (
             removed_endpoint,
             remaining_for_eventgroup,
-            port_still_in_use,
             transport,
+            owned_dedicated_socket,
         )
     };
+
+    // Check if this specific port is still used by any remaining subscription for this
+    // service instance. The endpoint registry tracks (service_id, instance_id) without the
+    // major version, so subscriptions of every major version keep a shared port registered.
+    // A dedicated socket, however, closes together with the subscription that bound it:
+    // then only the remaining eventgroups of this service key (the same subscription)
+    // keep the port registered, so a later fixed-port subscription binds it again.
+    let port_still_in_use = removed_endpoint.is_none_or(|endpoint| {
+        state
+            .subscriptions
+            .iter()
+            .filter(|(k, _)| {
+                if owned_dedicated_socket {
+                    **k == key
+                } else {
+                    k.service_id == key.service_id && k.instance_id == key.instance_id
+                }
+            })
+            .flat_map(|(_, subs)| subs)
+            .any(|s| s.local_endpoint.port() == endpoint.port())
+    });
 
     // If this port is no longer used by any subscription for this service, unregister it
     // This allows the port to be reused by future subscriptions.
