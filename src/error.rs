@@ -199,3 +199,55 @@ impl ProtocolError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_variants() -> Vec<Error> {
+        vec![
+            Error::Io(io::Error::other("socket gone")),
+            Error::Config(ConfigError::new("bad port")),
+            Error::Protocol(ProtocolError::new("bad header")),
+            Error::RuntimeShutdown,
+            Error::AlreadyOffered,
+            Error::SubscriptionRejected,
+            Error::NotAvailable,
+            Error::InvalidServiceId,
+            Error::TransportMismatch,
+        ]
+    }
+
+    #[test]
+    fn display_distinguishes_every_variant() {
+        let messages: Vec<String> = all_variants().iter().map(ToString::to_string).collect();
+        for message in &messages {
+            assert!(!message.is_empty(), "variant renders an empty message");
+        }
+        let unique: std::collections::HashSet<&String> = messages.iter().collect();
+        assert_eq!(
+            unique.len(),
+            messages.len(),
+            "duplicate messages: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn display_includes_wrapped_details() {
+        assert!(
+            Error::Io(io::Error::other("socket gone"))
+                .to_string()
+                .contains("socket gone")
+        );
+        assert!(
+            Error::Config(ConfigError::new("bad port"))
+                .to_string()
+                .contains("bad port")
+        );
+        assert!(
+            Error::Protocol(ProtocolError::new("bad header"))
+                .to_string()
+                .contains("bad header")
+        );
+    }
+}
