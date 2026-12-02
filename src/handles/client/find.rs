@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
-use crate::runtime::{Command, ServiceAvailability};
+use crate::runtime::{Command, ServiceFound};
 use crate::{InstanceId, MajorVersion, ServiceId};
 
 use super::OfferedService;
@@ -134,7 +134,7 @@ where
             .await?;
 
         // Wait for availability notification
-        let Some(ServiceAvailability::Available {
+        let Some(ServiceFound {
             key,
             offered_endpoints,
             sd_endpoint,
