@@ -2025,4 +2025,43 @@ mod tests {
         assert_eq!(received, (0..MESSAGES).collect::<Vec<_>>());
         Ok(())
     }
+
+    type Senders = HashMap<SocketAddrV4, ServerConnection>;
+
+    fn peer() -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 2), 40_000)
+    }
+
+    fn senders_with(addr: SocketAddrV4, connection_id: u64) -> (Senders, ConnectionReceiver) {
+        let (sender, outgoing) = connection_queue(1);
+        let connection = ServerConnection {
+            sender,
+            connection_id,
+        };
+        (HashMap::from([(addr, connection)]), outgoing)
+    }
+
+    #[test_log::test]
+    fn cleanup_of_current_connection_removes_its_sender() {
+        let (mut senders, _rx) = senders_with(peer(), 7);
+
+        remove_closed_connection(&mut senders, peer(), 7, 30_509);
+
+        assert!(senders.is_empty());
+    }
+
+    #[test_log::test]
+    fn stale_cleanup_keeps_newer_connection_sender() {
+        let (mut senders, _rx) = senders_with(peer(), 8);
+
+        remove_closed_connection(&mut senders, peer(), 7, 30_509);
+
+        assert_eq!(
+            senders
+                .get(&peer())
+                .map(|connection| connection.connection_id),
+            Some(8),
+            "a closed older connection must not remove the reconnected peer's sender (Bug [3])"
+        );
+    }
 }
