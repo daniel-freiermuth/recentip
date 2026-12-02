@@ -320,22 +320,32 @@ impl RpcTransportSender {
 // OFFERED SERVICES (SERVER-SIDE)
 // ============================================================================
 
+/// UDP RPC socket an offered service is reachable on
+#[derive(Clone)]
+pub struct UdpRpc {
+    pub(crate) endpoint: SocketAddrV4,
+    pub(crate) sender: RpcTransportSender,
+}
+
+/// TCP RPC listener an offered service is reachable on
+#[derive(Clone)]
+pub struct TcpRpc {
+    pub(crate) endpoint: SocketAddrV4,
+    pub(crate) sender: RpcTransportSender,
+    /// Channel to close TCP connections from a specific peer (feat_req_someipsd_872)
+    pub(crate) close_peer_tx: mpsc::Sender<(Ipv4Addr, Vec<u16>)>,
+}
+
 /// Tracked offered service (our offerings)
 pub struct OfferedService {
     pub(crate) major_version: u8,
     pub(crate) minor_version: u32,
     pub(crate) requests_tx: mpsc::Sender<ServiceRequest>,
     pub(crate) last_offer: Instant,
-    /// UDP endpoint for this service instance (if offering via UDP)
-    pub(crate) udp_endpoint: Option<SocketAddrV4>,
-    /// UDP transport sender (if offering via UDP)
-    pub(crate) udp_transport: Option<RpcTransportSender>,
-    /// TCP endpoint for this service instance (if offering via TCP)
-    pub(crate) tcp_endpoint: Option<SocketAddrV4>,
-    /// TCP transport sender (if offering via TCP)
-    pub(crate) tcp_transport: Option<RpcTransportSender>,
-    /// Channel to close TCP connections from a specific peer (feat_req_someipsd_872)
-    pub(crate) tcp_close_peer_tx: Option<mpsc::Sender<(Ipv4Addr, Vec<u16>)>>,
+    /// UDP socket (if offering via UDP)
+    pub(crate) udp: Option<UdpRpc>,
+    /// TCP listener (if offering via TCP)
+    pub(crate) tcp: Option<TcpRpc>,
     /// Configuration for which methods use EXCEPTION message type
     pub(crate) method_config: MethodConfig,
     /// Whether currently announcing via SD (false = bound but not announced)

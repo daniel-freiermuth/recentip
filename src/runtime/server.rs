@@ -51,7 +51,7 @@
 //! - Other handlers are sync and return `Vec<Action>`
 //! - Server responses must use the same transport as the request
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -62,7 +62,7 @@ use super::command::ServiceRequest;
 use super::sd::{Action, build_stop_offer_message};
 use super::state::{
     OfferedService, PendingServerResponse, RpcMessage, RpcSendMessage, RpcTransportSender,
-    RuntimeState, ServerUdpRpcSocket, ServiceKey, SubscriberKey,
+    RuntimeState, ServerUdpRpcSocket, ServiceKey, SubscriberKey, TcpRpc, UdpRpc,
 };
 use crate::config::RuntimeConfig;
 use crate::error::{Error, Result};
@@ -93,11 +93,9 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
     // Create channel for service requests
     let (requests_tx, requests_rx) = mpsc::channel(64);
 
-    // Track endpoints and transports
-    let mut udp_endpoint: Option<SocketAddrV4> = None;
-    let mut udp_transport: Option<RpcTransportSender> = None;
-    let mut tcp_endpoint: Option<SocketAddrV4> = None;
-    let mut tcp_transport: Option<RpcTransportSender> = None;
+    // Track the sockets this offer is reachable on
+    let mut udp: Option<UdpRpc> = None;
+    let mut tcp: Option<TcpRpc> = None;
 
     // Port selection for this instance.
     //
@@ -126,17 +124,9 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
         // For auto-port (port == 0) any existing socket qualifies; for an explicit port
         // only a socket already bound to that exact port qualifies.
         // The RPC header's service_id field is sufficient for routing so sharing is safe.
-        let reused = {
-            if let Some((ep, tx)) = find_shareable_udp_socket(state, service_id, port) {
-                udp_endpoint = Some(ep);
-                udp_transport = Some(tx);
-                true
-            } else {
-                false
-            }
-        };
+        udp = find_shareable_udp_socket(state, service_id, port);
 
-        if !reused {
+        if udp.is_none() {
             if port == 0 {
                 // Auto-port: scan forward with wrap-around through the entire
                 // port space until a free port is found (or a full circle fails).
@@ -157,8 +147,10 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
                         Ok(rpc_socket) => {
                             match spawn_rpc_socket_task(state, rpc_socket, rpc_tx.clone()) {
                                 Ok((endpoint, rpc_send_tx)) => {
-                                    udp_endpoint = Some(endpoint);
-                                    udp_transport = Some(RpcTransportSender::Udp(rpc_send_tx));
+                                    udp = Some(UdpRpc {
+                                        endpoint,
+                                        sender: RpcTransportSender::Udp(rpc_send_tx),
+                                    });
                                     state.next_server_rpc_port = next;
                                 }
                                 Err(e) => {
@@ -197,8 +189,10 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
             } else if let Some((endpoint, rpc_send_tx)) = reclaim_udp_rpc_socket(state, port).await
             {
                 // A stopped offering's socket on this port is still open: take it over.
-                udp_endpoint = Some(endpoint);
-                udp_transport = Some(RpcTransportSender::Udp(rpc_send_tx));
+                udp = Some(UdpRpc {
+                    endpoint,
+                    sender: RpcTransportSender::Udp(rpc_send_tx),
+                });
             } else {
                 // Explicit port: single attempt, no retry.
                 let rpc_addr = SocketAddrV4::new(*state.local_endpoint.ip(), port);
@@ -206,8 +200,10 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
                     Ok(rpc_socket) => {
                         match spawn_rpc_socket_task(state, rpc_socket, rpc_tx.clone()) {
                             Ok((endpoint, rpc_send_tx)) => {
-                                udp_endpoint = Some(endpoint);
-                                udp_transport = Some(RpcTransportSender::Udp(rpc_send_tx));
+                                udp = Some(UdpRpc {
+                                    endpoint,
+                                    sender: RpcTransportSender::Udp(rpc_send_tx),
+                                });
                             }
                             Err(e) => {
                                 tracing::error!("Failed to get local address for UDP RPC: {}", e);
@@ -227,7 +223,6 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
     }
 
     // Create TCP transport if configured
-    let mut tcp_close_peer_tx: Option<mpsc::Sender<(Ipv4Addr, Vec<u16>)>> = None;
     if let Some(port) = offer_config.tcp_port {
         if port == 0 {
             // Auto-port: scan forward with wrap-around.
@@ -250,9 +245,11 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
                             config.tcp_keepalive_server.clone(),
                         ) {
                             Ok(tcp_server) => {
-                                tcp_endpoint = Some(tcp_server.local_addr);
-                                tcp_transport = Some(RpcTransportSender::Tcp(tcp_server.send_tx));
-                                tcp_close_peer_tx = Some(tcp_server.close_peer_tx);
+                                tcp = Some(TcpRpc {
+                                    endpoint: tcp_server.local_addr,
+                                    sender: RpcTransportSender::Tcp(tcp_server.send_tx),
+                                    close_peer_tx: tcp_server.close_peer_tx,
+                                });
                                 state.next_server_rpc_port = next;
                             }
                             Err(e) => {
@@ -292,19 +289,9 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
         } else {
             // Explicit port: try to reuse an existing socket first (same rule as UDP —
             // different service_ids may share one listener), then bind fresh.
-            let reused = {
-                if let Some((ep, tx, close_tx)) = find_shareable_tcp_socket(state, service_id, port)
-                {
-                    tcp_endpoint = Some(ep);
-                    tcp_transport = Some(tx);
-                    tcp_close_peer_tx = close_tx;
-                    true
-                } else {
-                    false
-                }
-            };
+            tcp = find_shareable_tcp_socket(state, service_id, port);
 
-            if !reused {
+            if tcp.is_none() {
                 let rpc_addr = SocketAddrV4::new(*state.local_endpoint.ip(), port);
                 match L::bind(rpc_addr).await {
                     Ok(listener) => {
@@ -315,9 +302,11 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
                             config.tcp_keepalive_server.clone(),
                         ) {
                             Ok(tcp_server) => {
-                                tcp_endpoint = Some(tcp_server.local_addr);
-                                tcp_transport = Some(RpcTransportSender::Tcp(tcp_server.send_tx));
-                                tcp_close_peer_tx = Some(tcp_server.close_peer_tx);
+                                tcp = Some(TcpRpc {
+                                    endpoint: tcp_server.local_addr,
+                                    sender: RpcTransportSender::Tcp(tcp_server.send_tx),
+                                    close_peer_tx: tcp_server.close_peer_tx,
+                                });
                             }
                             Err(e) => {
                                 tracing::error!(
@@ -341,7 +330,7 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
     }
 
     // Ensure at least one transport was created
-    if udp_endpoint.is_none() && tcp_endpoint.is_none() {
+    if udp.is_none() && tcp.is_none() {
         tracing::error!("No transport configured for offer");
         let _ = response.send(Err(Error::Config(crate::error::ConfigError::new(
             "No transport configured",
@@ -357,11 +346,8 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
             minor_version,
             requests_tx,
             last_offer: Instant::now(),
-            udp_endpoint,
-            udp_transport,
-            tcp_endpoint,
-            tcp_transport,
-            tcp_close_peer_tx,
+            udp,
+            tcp,
             method_config: offer_config.method_config,
             is_announcing: true, // Offer immediately announces
         },
@@ -563,12 +549,17 @@ pub fn handle_incoming_request(
     // - If service_id matches exactly → route to that service
     // - If it doesn't → event_loop already tried an exact match, so this is truly unknown → error
     // - The unreachable None arm is kept for completeness but never reached in practice
-    let Some((service_key, offering)) = state.offered.iter().find(|(key, svc)| {
-        key.service_id == header.service_id
-            && (transport == Transport::Tcp && svc.tcp_endpoint.is_some_and(|ep| ep.port() == port)
-                || transport == Transport::Udp
-                    && svc.udp_endpoint.is_some_and(|ep| ep.port() == port))
-    }) else {
+    let Some((service_key, offering, rpc_transport)) =
+        state.offered.iter().find_map(|(key, svc)| {
+            // The socket that received the request is also the one the response goes out on
+            let (endpoint, sender) = match transport {
+                Transport::Tcp => svc.tcp.as_ref().map(|t| (t.endpoint, &t.sender))?,
+                Transport::Udp => svc.udp.as_ref().map(|u| (u.endpoint, &u.sender))?,
+            };
+            (key.service_id == header.service_id && endpoint.port() == port)
+                .then(|| (key, svc, sender.clone()))
+        })
+    else {
         // Service ID mismatch. The event_loop already tried an exact
         // (port + service_id) lookup before falling back to `key`, so
         // there is no same-port service with this service_id to route to.
@@ -580,9 +571,10 @@ pub fn handle_incoming_request(
             .offered
             .iter()
             .find(|(_, svc)| {
-                transport == Transport::Tcp && svc.tcp_endpoint.is_some_and(|ep| ep.port() == port)
+                transport == Transport::Tcp
+                    && svc.tcp.as_ref().is_some_and(|t| t.endpoint.port() == port)
                     || transport == Transport::Udp
-                        && svc.udp_endpoint.is_some_and(|ep| ep.port() == port)
+                        && svc.udp.as_ref().is_some_and(|u| u.endpoint.port() == port)
             })
             .map(|(k, _)| k)
         else {
@@ -614,19 +606,6 @@ pub fn handle_incoming_request(
             target: from,
             transport,
         });
-    };
-
-    // Determine transport for response
-    let Some(rpc_transport) = (match transport {
-        Transport::Tcp => offering.tcp_transport.clone(),
-        Transport::Udp => offering.udp_transport.clone(),
-    }) else {
-        tracing::error!(
-            "Received request via {:?} which is not configured for service 0x{:04x}",
-            transport,
-            offering.major_version
-        );
-        return None;
     };
 
     // Validate method_id early: high bit set means event ID, not method ID
@@ -741,9 +720,10 @@ pub fn handle_incoming_fire_forget(
     // If service_key is provided (from server RPC socket), validate service_id matches
     let Some((_, offered)) = state.offered.iter().find(|(key, svc)| {
         key.service_id == header.service_id
-            && (transport == Transport::Tcp && svc.tcp_endpoint.is_some_and(|ep| ep.port() == port)
+            && (transport == Transport::Tcp
+                && svc.tcp.as_ref().is_some_and(|t| t.endpoint.port() == port)
                 || transport == Transport::Udp
-                    && svc.udp_endpoint.is_some_and(|ep| ep.port() == port))
+                    && svc.udp.as_ref().is_some_and(|u| u.endpoint.port() == port))
     }) else {
         return;
     };
@@ -838,8 +818,8 @@ pub fn build_notification(
 // HELPER FUNCTIONS
 // ============================================================================
 
-/// Returns `(endpoint, transport_sender)` of an existing offered service whose
-/// UDP socket can be shared by a new service with `my_service_id`.
+/// Returns the UDP socket of an existing offered service that can be shared
+/// by a new service with `my_service_id`.
 ///
 /// Sharing is permissible only between services with **different** `service_id`s:
 /// the SOME/IP RPC header carries `service_id`, so incoming requests can be
@@ -849,24 +829,19 @@ fn find_shareable_udp_socket(
     state: &RuntimeState,
     my_service_id: ServiceId,
     port_hint: u16,
-) -> Option<(SocketAddrV4, RpcTransportSender)> {
-    state
-        .offered
-        .iter()
-        .find(|(key, svc)| {
-            key.service_id != my_service_id.value()
-                && svc.udp_endpoint.is_some()
-                && svc.udp_transport.is_some()
-                // For auto-port (0) any socket qualifies; for a fixed port only
-                // one already bound to that exact port qualifies.
-                && (port_hint == 0
-                    || svc.udp_endpoint.map(|ep| ep.port()) == Some(port_hint))
-        })
-        .and_then(|(_, svc)| Some((svc.udp_endpoint?, svc.udp_transport.clone()?)))
+) -> Option<UdpRpc> {
+    state.offered.iter().find_map(|(key, svc)| {
+        let udp = svc.udp.as_ref()?;
+        // For auto-port (0) any socket qualifies; for a fixed port only
+        // one already bound to that exact port qualifies.
+        (key.service_id != my_service_id.value()
+            && (port_hint == 0 || udp.endpoint.port() == port_hint))
+            .then(|| udp.clone())
+    })
 }
 
-/// Returns `(endpoint, transport_sender, close_peer_tx)` of an existing offered service
-/// whose TCP listener can be shared by a new service with `my_service_id`.
+/// Returns the TCP listener of an existing offered service that can be shared
+/// by a new service with `my_service_id`.
 ///
 /// Same sharing semantics as [`find_shareable_udp_socket`]: only different `service_id`s
 /// may share one listener because the SOME/IP RPC header carries `service_id` (but not
@@ -875,25 +850,13 @@ fn find_shareable_tcp_socket(
     state: &RuntimeState,
     my_service_id: ServiceId,
     port_hint: u16,
-) -> Option<(
-    SocketAddrV4,
-    RpcTransportSender,
-    Option<tokio::sync::mpsc::Sender<(std::net::Ipv4Addr, Vec<u16>)>>,
-)> {
-    state
-        .offered
-        .iter()
-        .find(|(key, svc)| {
-            key.service_id != my_service_id.value()
-                && svc.tcp_endpoint.is_some()
-                && svc.tcp_transport.is_some()
-                && (port_hint == 0 || svc.tcp_endpoint.map(|ep| ep.port()) == Some(port_hint))
-        })
-        .and_then(|(_, svc)| {
-            let ep = svc.tcp_endpoint?;
-            let tx = svc.tcp_transport.clone()?;
-            Some((ep, tx, svc.tcp_close_peer_tx.clone()))
-        })
+) -> Option<TcpRpc> {
+    state.offered.iter().find_map(|(key, svc)| {
+        let tcp = svc.tcp.as_ref()?;
+        (key.service_id != my_service_id.value()
+            && (port_hint == 0 || tcp.endpoint.port() == port_hint))
+            .then(|| tcp.clone())
+    })
 }
 
 /// Spawns a task to handle an RPC socket shared by one or more services, and tracks it
@@ -1015,10 +978,11 @@ async fn reclaim_udp_rpc_socket(
     state: &mut RuntimeState,
     port: u16,
 ) -> Option<(SocketAddrV4, mpsc::Sender<RpcSendMessage>)> {
-    let port_offered = state
-        .offered
-        .values()
-        .any(|svc| svc.udp_endpoint.is_some_and(|ep| ep.port() == port));
+    let port_offered = state.offered.values().any(|svc| {
+        svc.udp
+            .as_ref()
+            .is_some_and(|udp| udp.endpoint.port() == port)
+    });
     if port_offered {
         return None;
     }
