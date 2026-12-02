@@ -669,6 +669,8 @@ impl<'a, U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> OfferBuilder<'a
     /// # Errors
     ///
     /// - [`Error::InvalidServiceId`] if the service ID is reserved (0x0000 or 0xFFFF).
+    /// - [`Error::Config`] if the instance ID is reserved (0x0000 or 0xFFFF,
+    ///   including [`InstanceId::Any`]), per `feat_req_someip_579`.
     /// - [`Error::AlreadyOffered`] if the service is already being offered.
     /// - [`Error::RuntimeShutdown`] if the runtime has been dropped.
     pub async fn start(mut self) -> Result<ServiceOffering> {
@@ -676,6 +678,15 @@ impl<'a, U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> OfferBuilder<'a
         let Some(service_id) = self.service_id else {
             return Err(Error::InvalidServiceId);
         };
+
+        // Instance IDs 0x0000 and 0xFFFF must not be used for a service
+        // instance (feat_req_someip_579); 0xFFFF is the "all instances" wildcard.
+        if matches!(self.instance.value(), 0x0000 | 0xFFFF) {
+            return Err(Error::Config(crate::error::ConfigError::new(format!(
+                "Instance ID 0x{:04x} is reserved and cannot be offered",
+                self.instance.value()
+            ))));
+        }
 
         // Fallback to runtime config if no transport specified
         if !self.config.has_transport() {
