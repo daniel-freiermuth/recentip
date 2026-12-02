@@ -13,4 +13,5 @@ pub mod notification_header;
 pub mod offer_timing;
 pub mod sd_session;
 pub mod subscription_nack;
+pub mod teardown_ordering;
 pub mod transport_mismatch;

@@ -5,13 +5,12 @@
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 
 use crate::config::{TransportPolicy, TransportSelection};
 use crate::error::{Error, Result};
 use crate::handles::runtime::RuntimeInner;
-use crate::runtime::Command;
+use crate::runtime::{Command, TeardownCommand};
 use crate::{
     EventgroupId, InstanceId, MajorVersion, MethodId, OfferedEndpoints, Response, ServiceId,
 };
@@ -243,8 +242,7 @@ impl OfferedService {
         let sel = self.effective_transport()?;
 
         self.inner
-            .cmd_tx
-            .send(Command::Call {
+            .send_command(Command::Call {
                 service_id: self.service_id,
                 interface_version: self.major_version,
                 method_id: method.value(),
@@ -253,8 +251,7 @@ impl OfferedService {
                 target_endpoint: sel.remote_endpoint,
                 target_transport: sel.transport,
             })
-            .await
-            .map_err(|_| Error::RuntimeShutdown)?;
+            .await?;
 
         response_rx.await.map_err(|_| Error::RuntimeShutdown)?
     }
@@ -270,8 +267,7 @@ impl OfferedService {
         let sel = self.effective_transport()?;
 
         self.inner
-            .cmd_tx
-            .send(Command::FireAndForget {
+            .send_command(Command::FireAndForget {
                 service_id: self.service_id,
                 interface_version: self.major_version,
                 method_id: method.value(),
@@ -279,8 +275,7 @@ impl OfferedService {
                 target_endpoint: sel.remote_endpoint,
                 target_transport: sel.transport,
             })
-            .await
-            .map_err(|_| Error::RuntimeShutdown)?;
+            .await?;
 
         Ok(())
     }
@@ -401,31 +396,10 @@ impl Drop for OfferedService {
         // Use the original find criteria to match the key in find_requests.
         // This is critical: the Find command was registered with potentially wildcard
         // instance/version, so StopFind must use the same key.
-        let cmd = Command::StopFind {
+        self.inner.send_teardown(TeardownCommand::StopFind {
             service_id: self.service_id,
             instance_id: original_instance,
             major_version: original_version,
-        };
-
-        if let Err(e) = self.inner.cmd_tx.try_send(cmd) {
-            match e {
-                TrySendError::Full(_) => {
-                    tracing::warn!(
-                        "Failed to send StopFind for service {:04x}:{:04x}: \
-                         command channel full. Find will stop on runtime shutdown.",
-                        self.service_id.value(),
-                        original_instance.value()
-                    );
-                }
-                TrySendError::Closed(_) => {
-                    // Runtime already shut down - this is expected during shutdown
-                    tracing::debug!(
-                        "StopFind skipped: runtime already shut down (service {:04x}:{:04x})",
-                        self.service_id.value(),
-                        original_instance.value()
-                    );
-                }
-            }
-        }
+        });
     }
 }

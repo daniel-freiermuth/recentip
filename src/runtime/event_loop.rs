@@ -10,6 +10,7 @@
 //! - TCP and UDP message routing
 //! - Periodic tasks (cyclic offers, TTL expiry)
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +27,7 @@ use crate::runtime::ServiceAvailability;
 use crate::runtime::client::{handle_incoming_notification, handle_incoming_response};
 use crate::runtime::server::{handle_incoming_fire_forget, handle_incoming_request};
 use crate::runtime::{
-    Command, UnsubscribeEventgroup, client,
+    Command, SequencedTeardown, TeardownCommand, client,
     client_concurrent::handle_subscribe_tcp,
     sd::{
         Action, build_find_message, build_offer_message, handle_find_request, handle_offer,
@@ -83,7 +84,7 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
     sd_unicast_socket: Option<U>,
     config: RuntimeConfig,
     mut cmd_rx: mpsc::Receiver<Command>,
-    mut unsubscribe_rx: mpsc::UnboundedReceiver<UnsubscribeEventgroup>,
+    mut teardown_rx: mpsc::UnboundedReceiver<SequencedTeardown>,
     mut method_rx: mpsc::Receiver<RpcMessage>,
     rpc_tx: mpsc::Sender<RpcMessage>,
     mut tcp_rpc_rx: mpsc::Receiver<ServerTcpMessage>,
@@ -111,6 +112,11 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
             Box<dyn std::future::Future<Output = (PendingServerResponse, Result<Bytes>)> + Send>,
         >,
     > = FuturesUnordered::new();
+
+    // Number of commands received from `cmd_rx`, and teardowns waiting for the
+    // commands enqueued before them (see `SequencedTeardown`).
+    let mut received_commands: u64 = 0;
+    let mut pending_teardowns: VecDeque<SequencedTeardown> = VecDeque::new();
 
     loop {
         tokio::select! {
@@ -305,16 +311,33 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
                 }
             }
 
-            // Handle unsubscribes of dropped Subscriptions
-            Some(unsubscribe) = unsubscribe_rx.recv() => {
-                handle_unsubscribe_eventgroup(unsubscribe, &mut state);
+            // Handle teardown from dropped handles
+            Some(teardown) = teardown_rx.recv() => {
+                pending_teardowns.push_back(teardown);
+                for action in take_due_teardowns(&mut pending_teardowns, received_commands, &mut state) {
+                    execute_action(&sd_multicast_socket, sd_unicast_socket.as_ref(), &config, &mut state, action, &mut pending_responses, &tcp_pool).await;
+                }
             }
 
             // Handle commands from handles
             cmd = cmd_rx.recv() => {
-                // Unsubscribes queued before this command must take effect first,
-                // e.g. a drop followed by a re-subscribe on the same fixed port.
-                drain_unsubscribes(&mut unsubscribe_rx, &mut state);
+                // Apply teardowns issued before this command was enqueued, so a
+                // dropped offering's StopOffer can never remove a later re-offer.
+                // On shutdown, apply every pending teardown.
+                while let Ok(teardown) = teardown_rx.try_recv() {
+                    pending_teardowns.push_back(teardown);
+                }
+                let due = if matches!(cmd, Some(Command::Shutdown) | None) {
+                    u64::MAX
+                } else {
+                    received_commands
+                };
+                for action in take_due_teardowns(&mut pending_teardowns, due, &mut state) {
+                    execute_action(&sd_multicast_socket, sd_unicast_socket.as_ref(), &config, &mut state, action, &mut pending_responses, &tcp_pool).await;
+                }
+                if cmd.is_some() {
+                    received_commands += 1;
+                }
                 match cmd {
                     Some(Command::Shutdown) | None => {
                         tracing::info!("SomeIp shutting down, draining {} pending responses", pending_responses.len());
@@ -415,6 +438,10 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
                             }
                         }
                     }
+                }
+                // Apply teardowns that were waiting for exactly this command.
+                for action in take_due_teardowns(&mut pending_teardowns, received_commands, &mut state) {
+                    execute_action(&sd_multicast_socket, sd_unicast_socket.as_ref(), &config, &mut state, action, &mut pending_responses, &tcp_pool).await;
                 }
             }
 
@@ -1263,35 +1290,6 @@ fn rebase_option_indices(
         .collect()
 }
 
-/// Apply the unsubscribe of one eventgroup of a dropped `Subscription`
-fn handle_unsubscribe_eventgroup(unsubscribe: UnsubscribeEventgroup, state: &mut RuntimeState) {
-    let UnsubscribeEventgroup {
-        service_id,
-        instance_id,
-        major_version,
-        eventgroup_id,
-        subscription_id,
-    } = unsubscribe;
-    client::handle_unsubscribe(
-        service_id,
-        instance_id,
-        major_version,
-        eventgroup_id,
-        subscription_id,
-        state,
-    );
-}
-
-/// Apply every queued unsubscribe of dropped `Subscription`s
-fn drain_unsubscribes(
-    unsubscribe_rx: &mut mpsc::UnboundedReceiver<UnsubscribeEventgroup>,
-    state: &mut RuntimeState,
-) {
-    while let Ok(unsubscribe) = unsubscribe_rx.try_recv() {
-        handle_unsubscribe_eventgroup(unsubscribe, state);
-    }
-}
-
 /// Handle a command from a handle
 fn handle_command(cmd: Command, state: &mut RuntimeState) -> Option<Vec<Action>> {
     let mut actions = Vec::new();
@@ -1311,22 +1309,6 @@ fn handle_command(cmd: Command, state: &mut RuntimeState) -> Option<Vec<Action>>
                 state,
                 &mut actions,
             );
-        }
-
-        Command::StopFind {
-            service_id,
-            instance_id,
-            major_version,
-        } => {
-            client::handle_stop_find(service_id, instance_id, major_version, state);
-        }
-
-        Command::StopOffer {
-            service_id,
-            instance_id,
-            major_version,
-        } => {
-            server::handle_stop_offer(service_id, instance_id, major_version, state, &mut actions);
         }
 
         Command::Call {
@@ -1424,6 +1406,70 @@ fn handle_command(cmd: Command, state: &mut RuntimeState) -> Option<Vec<Action>>
     } else {
         Some(actions)
     }
+}
+
+/// Apply, in order, every pending teardown whose preceding commands have all
+/// been received (`after_commands <= received_commands`).
+///
+/// Teardowns arrive in `after_commands` order, so this stops at the first one
+/// that still has to wait.
+fn take_due_teardowns(
+    pending: &mut VecDeque<SequencedTeardown>,
+    received_commands: u64,
+    state: &mut RuntimeState,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    while pending
+        .front()
+        .is_some_and(|t| t.after_commands <= received_commands)
+    {
+        if let Some(teardown) = pending.pop_front() {
+            actions.extend(handle_teardown(teardown.command, state));
+        }
+    }
+    actions
+}
+
+/// Handle a teardown command from a dropped handle
+fn handle_teardown(cmd: TeardownCommand, state: &mut RuntimeState) -> Vec<Action> {
+    let mut actions = Vec::new();
+
+    match cmd {
+        TeardownCommand::StopFind {
+            service_id,
+            instance_id,
+            major_version,
+        } => {
+            client::handle_stop_find(service_id, instance_id, major_version, state);
+        }
+
+        TeardownCommand::StopOffer {
+            service_id,
+            instance_id,
+            major_version,
+        } => {
+            server::handle_stop_offer(service_id, instance_id, major_version, state, &mut actions);
+        }
+
+        TeardownCommand::Unsubscribe {
+            service_id,
+            instance_id,
+            major_version,
+            eventgroup_id,
+            subscription_id,
+        } => {
+            client::handle_unsubscribe(
+                service_id,
+                instance_id,
+                major_version,
+                eventgroup_id,
+                subscription_id,
+                state,
+            );
+        }
+    }
+
+    actions
 }
 
 /// Handle periodic tasks

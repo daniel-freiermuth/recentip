@@ -2384,3 +2384,95 @@ fn test_start_rejects_zero_ttls_and_cyclic_delay() {
         sim.run().unwrap();
     }
 }
+
+/// Dropping a `ServiceOffering` while publishers keep the bounded command
+/// channel saturated with `notify()` calls must still stop the offer: the
+/// StopOffer reaches the network while the runtime is alive, not only at
+/// runtime shutdown.
+#[test_log::test]
+fn drop_offering_under_saturated_command_channel_stops_offer() {
+    const PUBLISHERS: usize = 128;
+    const NOTIFIES_PER_PUBLISHER: usize = 50;
+
+    let unavailable_seen = Arc::new(AtomicBool::new(false));
+    let unavailable_clone = Arc::clone(&unavailable_seen);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        // Let the monitor start first so it sees the offer lifecycle.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+        let event = offering
+            .event(EventId::new(0x8001).unwrap())
+            .eventgroup(EventgroupId::new(0x01).unwrap())
+            .create()
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // Flood the command channel: far more concurrently looping notify()
+        // publishers than its capacity, so it is full when the offering drops.
+        let publishers: Vec<_> = (0..PUBLISHERS)
+            .map(|_| {
+                let event = event.clone();
+                tokio::spawn(async move {
+                    for _ in 0..NOTIFIES_PER_PUBLISHER {
+                        event.notify(b"payload").await?;
+                    }
+                    Ok::<_, recentip::Error>(())
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+
+        drop(offering);
+
+        for publisher in publishers {
+            publisher.await.unwrap().unwrap();
+        }
+        // Keep the runtime alive well past the monitor's observation window so
+        // the shutdown-time StopOffer cannot satisfy the assertion.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Ok(())
+    });
+
+    sim.client("monitor", async move {
+        let runtime = crate::helpers::start_turmoil_runtime("monitor").await;
+        let mut sd_events = runtime.monitor_sd().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), sd_events.recv()).await {
+                Ok(Some(recentip::SdEvent::ServiceUnavailable {
+                    service_id: TEST_SERVICE_ID,
+                    instance_id: 0x0001,
+                })) => {
+                    unavailable_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => break,
+            }
+        }
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    assert!(
+        unavailable_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "StopOffer must be observed on the network after dropping the offering"
+    );
+}

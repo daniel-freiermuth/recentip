@@ -125,15 +125,13 @@ where
         // Register find request with the runtime
         self.runtime
             .inner()
-            .cmd_tx
-            .send(Command::Find {
+            .send_command(Command::Find {
                 service_id,
                 instance_id: self.instance_id,
                 major_version: self.major_version,
                 notify: notify_tx,
             })
-            .await
-            .map_err(|_| Error::RuntimeShutdown)?;
+            .await?;
 
         // Wait for availability notification
         let Some(ServiceAvailability::Available {

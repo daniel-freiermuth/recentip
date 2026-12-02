@@ -20,13 +20,26 @@
 //!
 //! | Category | Commands | Description |
 //! |----------|----------|-------------|
-//! | Discovery | `Find`, `StopFind` | Client service discovery |
-//! | Offering | `Offer`, `Bind`, `StartAnnouncing`, `StopAnnouncing` | Server lifecycle |
+//! | Discovery | `Find` | Client service discovery |
+//! | Offering | `Offer`, `RegisterEvent` | Server lifecycle |
 //! | RPC | `Call`, `FireAndForget` | Client method invocation |
 //! | Pub/Sub | `Subscribe`, `Notify` | Event subscription |
 //!
-//! Unsubscribes are not commands: a dropped `Subscription` sends one
-//! [`UnsubscribeEventgroup`] per eventgroup through a separate unbounded channel.
+//! ## Teardown Commands
+//!
+//! Handle `Drop` impls cannot await, so they cannot wait for capacity on the
+//! bounded command channel (which `notify()` and RPC calls may keep full).
+//! [`TeardownCommand`]s (`StopFind`, `StopOffer`, `Unsubscribe`) therefore
+//! travel on a separate unbounded channel. Its size is bounded in practice by
+//! the number of live handles, since each handle emits its teardown once.
+//!
+//! Ordering matches a single FIFO channel: every teardown carries the number
+//! of commands enqueued before it ([`SequencedTeardown::after_commands`]). The
+//! event loop applies it only after receiving that many commands, and before
+//! the next one. So `notify().await; drop(offering)` sends the event before
+//! the StopOffer, and drop-then-re-offer never lets the old StopOffer remove
+//! the new offer. A delayed teardown waits only for commands that are already
+//! in the bounded queue, so it is never lost.
 //!
 //! ## Response Pattern
 //!
@@ -77,12 +90,6 @@ pub enum Command {
         major_version: MajorVersion,
         notify: mpsc::Sender<ServiceAvailability>,
     },
-    /// Stop finding a service
-    StopFind {
-        service_id: ServiceId,
-        instance_id: InstanceId,
-        major_version: MajorVersion,
-    },
     /// Offer a service
     Offer {
         service_id: ServiceId,
@@ -92,12 +99,6 @@ pub enum Command {
         /// Transport endpoints to offer on (TCP port, UDP port)
         offer_config: crate::config::OfferConfig,
         response: oneshot::Sender<Result<mpsc::Receiver<ServiceRequest>>>,
-    },
-    /// Stop offering a service
-    StopOffer {
-        service_id: ServiceId,
-        instance_id: InstanceId,
-        major_version: u8,
     },
     /// Call a method
     Call {
@@ -166,21 +167,41 @@ pub enum Command {
     MonitorSd { events: mpsc::Sender<SdEvent> },
 }
 
-/// Unsubscribe one eventgroup of a dropped `Subscription`.
+/// Lifecycle teardown sent from handle `Drop` impls to the runtime task.
 ///
-/// Sent through an unbounded channel instead of the bounded [`Command`] channel:
-/// `Subscription::drop` is synchronous and cannot wait for capacity, so a full
-/// command channel would lose the unsubscribe and the eventgroup would keep being
-/// renewed on every offer. The queue stays bounded by the subscriptions the
-/// runtime has accepted. The event loop applies all queued unsubscribes before
-/// each [`Command`], keeping them ordered before commands sent after the drop.
-#[derive(Clone, Copy)]
-pub struct UnsubscribeEventgroup {
-    pub service_id: ServiceId,
-    pub instance_id: InstanceId,
-    pub major_version: u8,
-    pub eventgroup_id: u16,
-    pub subscription_id: u64,
+/// Delivered on an unbounded channel so that dropping a handle never loses
+/// its teardown while the runtime is alive (see module docs).
+#[derive(Debug, Clone, Copy)]
+pub enum TeardownCommand {
+    /// Stop finding a service
+    StopFind {
+        service_id: ServiceId,
+        instance_id: InstanceId,
+        major_version: MajorVersion,
+    },
+    /// Stop offering a service
+    StopOffer {
+        service_id: ServiceId,
+        instance_id: InstanceId,
+        major_version: u8,
+    },
+    /// Unsubscribe from an eventgroup
+    Unsubscribe {
+        service_id: ServiceId,
+        instance_id: InstanceId,
+        major_version: u8,
+        eventgroup_id: u16,
+        subscription_id: u64,
+    },
+}
+
+/// A [`TeardownCommand`] stamped with its position in the command stream.
+#[derive(Debug)]
+pub struct SequencedTeardown {
+    /// Number of [`Command`]s enqueued before this teardown was issued. The
+    /// runtime applies the teardown once it has received that many commands.
+    pub after_commands: u64,
+    pub command: TeardownCommand,
 }
 
 /// Service Discovery event notification

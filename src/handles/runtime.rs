@@ -25,7 +25,7 @@
 //! the background task to complete gracefully.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc;
 
@@ -34,7 +34,7 @@ use crate::error::{Error, Result};
 use crate::handles::{FindBuilder, ServiceOffering};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
 use crate::runtime::{
-    Command,
+    Command, SequencedTeardown, TeardownCommand,
     event_loop::runtime_task,
     state::{RpcMessage, RpcSendMessage, RuntimeState},
 };
@@ -54,12 +54,20 @@ pub(crate) struct RuntimeInner {
     ///
     /// All handle operations (find, offer, call, etc.) send commands through
     /// this channel. The runtime's event loop receives and processes them.
-    pub(crate) cmd_tx: mpsc::Sender<Command>,
-    /// Channel for the unsubscribes of dropped `Subscription`s.
+    /// Use [`RuntimeInner::send_command`] so `enqueued_commands` stays exact.
+    cmd_tx: mpsc::Sender<Command>,
+    /// Unbounded channel for lifecycle teardown sent from handle `Drop` impls.
     ///
-    /// Unbounded because `Drop` cannot wait for capacity; see
-    /// [`UnsubscribeEventgroup`](crate::runtime::UnsubscribeEventgroup).
-    pub(crate) unsubscribe_tx: mpsc::UnboundedSender<crate::runtime::UnsubscribeEventgroup>,
+    /// Separate from `cmd_tx` so a saturated command channel cannot cause a
+    /// dropped handle's `StopOffer`/`Unsubscribe`/`StopFind` to be lost.
+    /// Use [`RuntimeInner::send_teardown`].
+    teardown_tx: mpsc::UnboundedSender<SequencedTeardown>,
+    /// Number of commands enqueued on `cmd_tx`.
+    ///
+    /// Incremented in the same critical section as the enqueue, and read in
+    /// the same critical section as a teardown send, so the stamp on every
+    /// teardown is exactly its position in the command stream.
+    enqueued_commands: Mutex<u64>,
     /// `SomeIp` configuration (for static proxy creation)
     pub(crate) config: crate::config::RuntimeConfig,
     /// Discovered services (shared for is_offer_alive() checks)
@@ -69,6 +77,51 @@ pub(crate) struct RuntimeInner {
             crate::runtime::state::DiscoveredService,
         >,
     >,
+}
+
+impl RuntimeInner {
+    /// Send a command to the runtime task, waiting for channel capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RuntimeShutdown`] if the runtime task has stopped.
+    pub(crate) async fn send_command(&self, cmd: Command) -> Result<()> {
+        let permit = self
+            .cmd_tx
+            .reserve()
+            .await
+            .map_err(|_| Error::RuntimeShutdown)?;
+        let mut enqueued = self.lock_enqueued_commands();
+        *enqueued += 1;
+        permit.send(cmd);
+        drop(enqueued);
+        Ok(())
+    }
+
+    /// Deliver a teardown command to the runtime task from a `Drop` impl.
+    ///
+    /// Never blocks and never fails while the runtime is alive. The runtime
+    /// applies it after every command enqueued before this call and before
+    /// every command enqueued after it. If the runtime has already shut down,
+    /// there is nothing left to tear down and the command is discarded.
+    pub(crate) fn send_teardown(&self, command: TeardownCommand) {
+        let enqueued = self.lock_enqueued_commands();
+        let sent = self.teardown_tx.send(SequencedTeardown {
+            after_commands: *enqueued,
+            command,
+        });
+        drop(enqueued);
+        if let Err(mpsc::error::SendError(teardown)) = sent {
+            tracing::debug!("Teardown skipped: runtime already shut down ({teardown:?})");
+        }
+    }
+
+    fn lock_enqueued_commands(&self) -> MutexGuard<'_, u64> {
+        // The guarded sections cannot panic; recover the count regardless.
+        self.enqueued_commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 // ============================================================================
@@ -197,9 +250,9 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
 
         // Create command channel
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
-
-        // Create unsubscribe channel (for Subscription::drop)
-        let (unsubscribe_tx, unsubscribe_rx) = mpsc::unbounded_channel();
+        // Teardown channel: unbounded so handle Drop impls can never lose a
+        // teardown to back-pressure. Bounded in practice by live handles.
+        let (teardown_tx, teardown_rx) = mpsc::unbounded_channel();
 
         // Create RPC message channel (for messages from UDP RPC socket tasks to runtime)
         let (method_tx, method_rx) = mpsc::channel::<RpcMessage>(100);
@@ -276,7 +329,8 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
 
         let inner = Arc::new(RuntimeInner {
             cmd_tx,
-            unsubscribe_tx,
+            teardown_tx,
+            enqueued_commands: Mutex::new(0),
             config: config.clone(),
             discovered: Arc::clone(&state.discovered),
         });
@@ -287,7 +341,7 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
                 sd_unicast_socket,
                 config,
                 cmd_rx,
-                unsubscribe_rx,
+                teardown_rx,
                 method_rx,
                 method_tx,
                 tcp_method_rx,
@@ -435,7 +489,7 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
     /// ```
     pub async fn shutdown(mut self) {
         // Send shutdown command to the runtime task
-        let _ = self.inner.cmd_tx.send(Command::Shutdown).await;
+        let _ = self.inner.send_command(Command::Shutdown).await;
 
         // Wait for the runtime task to complete
         if let Some(handle) = self.runtime_task.take() {
@@ -491,10 +545,8 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
     pub async fn monitor_sd(&self) -> Result<mpsc::Receiver<SdEvent>> {
         let (tx, rx) = mpsc::channel(100);
         self.inner
-            .cmd_tx
-            .send(Command::MonitorSd { events: tx })
-            .await
-            .map_err(|_| Error::RuntimeShutdown)?;
+            .send_command(Command::MonitorSd { events: tx })
+            .await?;
         Ok(rx)
     }
 
@@ -699,8 +751,7 @@ impl<'a, U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> OfferBuilder<'a
 
         self.runtime
             .inner
-            .cmd_tx
-            .send(Command::Offer {
+            .send_command(Command::Offer {
                 service_id,
                 instance_id: self.instance,
                 major_version: self.major_version,
@@ -708,8 +759,7 @@ impl<'a, U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> OfferBuilder<'a
                 offer_config: self.config,
                 response: response_tx,
             })
-            .await
-            .map_err(|_| Error::RuntimeShutdown)?;
+            .await?;
 
         let requests_rx = response_rx.await.map_err(|_| Error::RuntimeShutdown)??;
 

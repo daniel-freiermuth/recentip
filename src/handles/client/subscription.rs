@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::{Transport, TransportPolicy};
 use crate::error::{Error, Result};
 use crate::handles::runtime::RuntimeInner;
-use crate::runtime::{Command, UnsubscribeEventgroup};
+use crate::runtime::{Command, TeardownCommand};
 use crate::{Event, EventgroupId, InstanceId, OfferedEndpoints, ServiceId};
 
 /// Builder for subscribing to eventgroups.
@@ -158,8 +158,7 @@ impl SubscriptionBuilder {
             let (response_tx, response_rx) = oneshot::channel();
 
             inner
-                .cmd_tx
-                .send(Command::Subscribe {
+                .send_command(Command::Subscribe {
                     service_id,
                     instance_id,
                     major_version,
@@ -171,8 +170,7 @@ impl SubscriptionBuilder {
                     sd_endpoint,
                     local_port: pref.local_port,
                 })
-                .await
-                .map_err(|_| Error::RuntimeShutdown)?;
+                .await?;
 
             match response_rx.await.map_err(|_| Error::RuntimeShutdown)? {
                 Ok(subscription_id) => {
@@ -264,28 +262,14 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        // Unsubscribe from all eventgroups.
-        //
-        // Drop cannot be async, so the unsubscribes go through an unbounded channel:
-        // a bounded one would lose them once full (e.g. more than its capacity of
-        // eventgroups dropped on a current-thread runtime), and the runtime would
-        // keep renewing those eventgroups on every offer.
         for eventgroup in &self.eventgroups {
-            let unsubscribe = UnsubscribeEventgroup {
+            self.inner.send_teardown(TeardownCommand::Unsubscribe {
                 service_id: self.service_id,
                 instance_id: self.instance_id,
                 major_version: self.major_version,
                 eventgroup_id: eventgroup.value(),
                 subscription_id: self.id,
-            };
-            if self.inner.unsubscribe_tx.send(unsubscribe).is_err() {
-                // Runtime already shut down - this is expected during shutdown
-                tracing::debug!(
-                    "Unsubscribe skipped: runtime already shut down (service {:04x}:{:04x})",
-                    self.service_id.value(),
-                    self.instance_id.value()
-                );
-            }
+            });
         }
     }
 }
