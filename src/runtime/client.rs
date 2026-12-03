@@ -407,11 +407,11 @@ pub fn handle_find(
     let search_key = ServiceKey::new(service_id, instance_id, major_version.value());
 
     // Check if we already have a matching discovered service
-    // Use wildcard-aware matching via DiscoveredServiceKey::matches()
+    // Wildcards apply on the search side only (see ServiceKey::matches())
     let found = state
         .discovered
         .iter()
-        .find(|entry| entry.key().matches(search_key));
+        .find(|entry| search_key.matches(*entry.key()));
 
     if let Some(discovered_service) = found {
         let _ = notify.try_send(ServiceAvailability::Available {

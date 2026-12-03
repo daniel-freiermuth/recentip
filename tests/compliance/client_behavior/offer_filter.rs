@@ -144,3 +144,94 @@ fn client_ignores_offer_with_unspecified_endpoint_ip() {
 
     sim.run().unwrap();
 }
+
+/// feat_req_someip_579: instance ID 0xFFFF is reserved ("all instances"); like
+/// major version 0xFF ("any"), it is a wildcard in FindService only. A received
+/// OfferService carrying them must not satisfy a find() for a specific instance
+/// and major version.
+///
+/// # Setup
+/// - Wire server repeatedly offers `TEST_SERVICE_ID` with instance 0xFFFF and
+///   major version 0xFF from a valid endpoint
+/// - Library client finds instance 1, major version 1:
+///   1. while the offers arrive (pending-find notification path)
+///   2. again, after the offer has been recorded (already-discovered path)
+///
+/// # Expected
+/// - Neither find() returns a proxy
+#[test_log::test]
+fn client_specific_find_not_satisfied_by_wildcard_offer() {
+    covers!(feat_req_someip_579);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("wire_server", || async move {
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+        let sd_multicast: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+        let my_ip: std::net::Ipv4Addr = turmoil::lookup("wire_server").to_string().parse().unwrap();
+
+        let mut session_id: u16 = 1;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            let offer = build_sd_offer_with_session(
+                TEST_SERVICE_ID,
+                0xFFFF, // reserved "all instances" — invalid in an offer
+                0xFF,   // reserved "any major version" — invalid in an offer
+                0,
+                my_ip,
+                30509,
+                3600,
+                session_id,
+                session_id == 1,
+                false,
+            );
+            session_id = session_id.wrapping_add(1);
+            sd_socket.send_to(&offer, sd_multicast).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        // Path 1: find is pending when the wildcard offer arrives.
+        let pending = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001))
+                .major_version(1),
+        )
+        .await;
+        assert!(
+            !matches!(pending, Ok(Ok(_))),
+            "Pending find(instance 1, major 1) must NOT resolve via an offer for \
+             instance 0xFFFF / major 0xFF"
+        );
+
+        // Path 2: the wildcard offer has already been recorded.
+        let discovered = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001))
+                .major_version(1),
+        )
+        .await;
+        assert!(
+            !matches!(discovered, Ok(Ok(_))),
+            "find(instance 1, major 1) must NOT match a recorded offer for \
+             instance 0xFFFF / major 0xFF"
+        );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
