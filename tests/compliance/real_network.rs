@@ -415,41 +415,49 @@ async fn recv_udp_response(socket: &tokio::net::UdpSocket) -> (u16, u8, Vec<u8>)
     )
 }
 
-/// Re-offering a service on its fixed `udp_port` while the stopped offering
-/// still owes a response.
+/// Service on another fixed UDP port, offered between the drop and the
+/// re-offer in [`reoffer_fixed_port_while_response_pending`].
+struct OtherService {
+    service_id: u16,
+    udp_port: u16,
+}
+
+/// Offer `service_id` on the fixed `udp_port`, receive a request, drop the
+/// offering while the request is unanswered, optionally offer `other`, then
+/// re-offer on `udp_port`.
 ///
 /// The pending response keeps the old RPC socket open (its context holds the
 /// socket's sender), so binding the port again would fail with `AddrInUse`
 /// for as long as the response is outstanding. The new offering must take
 /// over the still-open socket: the pending response is still delivered, and
 /// new requests reach the new offering.
-#[tokio::test]
-async fn udp_reoffer_fixed_port_while_response_pending_real_network() {
-    // Below the Linux default ephemeral range (32768–60999).
-    const SD_PORT: u16 = 19916;
-    const SERVER_UDP_PORT: u16 = 19918;
-    const SVC_ID: u16 = 0x1243;
+async fn reoffer_fixed_port_while_response_pending(
+    sd_port: u16,
+    udp_port: u16,
+    service_id: u16,
+    other: Option<OtherService>,
+) {
     const METHOD_ID: u16 = 0x0001;
-    let server_addr: SocketAddr = format!("127.0.0.1:{SERVER_UDP_PORT}").parse().unwrap();
+    let server_addr: SocketAddr = format!("127.0.0.1:{udp_port}").parse().unwrap();
 
     let runtime = recentip::configure()
         .sd_multicast_group("239.255.255.250".parse().unwrap())
         .sd_unicast("127.0.0.1".parse().unwrap())
-        .sd_port(SD_PORT)
+        .sd_port(sd_port)
         .start()
         .await
         .expect("Server runtime");
     let offer = || {
         runtime
-            .offer(SVC_ID, InstanceId::Id(0x0001))
+            .offer(service_id, InstanceId::Id(0x0001))
             .version(1, 0)
-            .udp_port(SERVER_UDP_PORT)
+            .udp_port(udp_port)
             .start()
     };
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     let mut offering = offer().await.expect("First offer");
-    let request = crate::helpers::SomeIpPacketBuilder::request(SVC_ID, METHOD_ID).session_id(1);
+    let request = crate::helpers::SomeIpPacketBuilder::request(service_id, METHOD_ID).session_id(1);
     client.send_to(&request.build(), server_addr).await.unwrap();
     let Some(ServiceEvent::Call {
         responder: pending, ..
@@ -463,6 +471,18 @@ async fn udp_reoffer_fixed_port_while_response_pending_real_network() {
     drop(offering);
     // Not a race: the old socket stays bound until `pending` is answered.
     tokio::time::sleep(Duration::from_millis(200)).await;
+    let _other_offering = match other {
+        Some(other) => Some(
+            runtime
+                .offer(other.service_id, InstanceId::Id(0x0001))
+                .version(1, 0)
+                .udp_port(other.udp_port)
+                .start()
+                .await
+                .expect("Offer of the other service"),
+        ),
+        None => None,
+    };
     let mut offering = offer()
         .await
         .expect("re-offer on the same fixed port must succeed while a response is pending");
@@ -470,7 +490,7 @@ async fn udp_reoffer_fixed_port_while_response_pending_real_network() {
     pending.reply(b"old").expect("Reply");
     assert_eq!(recv_udp_response(&client).await, (1, 0x00, b"old".to_vec()));
 
-    let request = crate::helpers::SomeIpPacketBuilder::request(SVC_ID, METHOD_ID).session_id(2);
+    let request = crate::helpers::SomeIpPacketBuilder::request(service_id, METHOD_ID).session_id(2);
     client.send_to(&request.build(), server_addr).await.unwrap();
     let Some(ServiceEvent::Call { responder, .. }) =
         tokio::time::timeout(Duration::from_secs(5), offering.next())
@@ -483,6 +503,31 @@ async fn udp_reoffer_fixed_port_while_response_pending_real_network() {
     assert_eq!(recv_udp_response(&client).await, (2, 0x00, b"new".to_vec()));
 
     runtime.shutdown().await;
+}
+
+/// Re-offering a service on its fixed `udp_port` while the stopped offering
+/// still owes a response.
+#[tokio::test]
+async fn udp_reoffer_fixed_port_while_response_pending_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    reoffer_fixed_port_while_response_pending(19916, 19918, 0x1243, None).await;
+}
+
+/// As above, but a different service is offered on another fixed port between
+/// the drop and the re-offer.
+///
+/// Offering that service binds a new RPC socket. The runtime must still track
+/// the stopped offering's socket, and the service on the other port must not
+/// count as a user of the re-offered port. Otherwise the re-offer binds the
+/// port again and fails with `AddrInUse`.
+#[tokio::test]
+async fn udp_reoffer_fixed_port_while_response_pending_other_service_offered_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    let other = OtherService {
+        service_id: 0x1247,
+        udp_port: 19928,
+    };
+    reoffer_fixed_port_while_response_pending(19925, 19927, 0x1246, Some(other)).await;
 }
 
 /// Dropping an offering and re-offering it at once on the same fixed
