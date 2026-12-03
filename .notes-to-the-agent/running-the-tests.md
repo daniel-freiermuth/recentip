@@ -75,3 +75,20 @@ still buffers ~2.8 MB (47 messages of 60 KB) before the server's `write_all`
 blocks. End to end, a library client on its own current-thread runtime in a
 `std::thread` that blocks the thread after subscribing over TCP is a stalled
 subscriber.
+
+## someip-lints
+
+`cd someip-lints && cargo test` runs the dylint UI tests (`ui/*.rs`) and
+`examples/real_someip.rs` against the real `recentip` (path dev-dependency; nightly
+from `someip-lints/rust-toolchain`). If `/tmp` is full, set `TMPDIR` to a dir
+on a disk with space (cc/rustc write temp files there).
+
+`cargo-dylint` is not installed, but the driver is
+(`~/.dylint_drivers/<toolchain>-x86_64-unknown-linux-gnu/dylint-driver`, where
+`<toolchain>` is the channel in `someip-lints/rust-toolchain`). To run the lint
+on real code: copy `$CARGO_TARGET_DIR/debug/libsomeip_lints.so` to
+`<dir>/libsomeip_lints@<toolchain>-x86_64-unknown-linux-gnu.so`, then
+`RUSTUP_TOOLCHAIN=<toolchain> CARGO_TARGET_DIR=<separate dir>
+RUSTC_WORKSPACE_WRAPPER=~/.dylint_drivers/<toolchain>-x86_64-unknown-linux-gnu/dylint-driver
+DYLINT_LIBS='["<dir>/libsomeip_lints@...so"]' cargo check --examples`.
+Use a separate target dir: the wrapper changes rustc fingerprints.
