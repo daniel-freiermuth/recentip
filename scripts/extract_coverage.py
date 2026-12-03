@@ -101,8 +101,10 @@ def extract_covers_from_file(file_path: Path) -> list[TestCoverage]:
             # Parse the requirement IDs from covers!(id1, id2, ...)
             req_str = covers_match.group(1)
             # Split by comma and clean up
-            reqs = [r.strip() for r in req_str.replace('\n', ' ').split(',')]
-            reqs = [r for r in reqs if r and not r.startswith('//')]
+            # Drop line comments first so they can't swallow the following ID
+            req_str = re.sub(r'//[^\n]*', '', req_str)
+            reqs = [r.strip() for r in req_str.split(',')]
+            reqs = [r for r in reqs if r]
             requirements.extend(reqs)
         
         if requirements:
