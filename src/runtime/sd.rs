@@ -204,7 +204,8 @@ pub fn handle_offer(
         entry.ttl
     );
 
-    let is_new = !state.discovered.contains_key(&key);
+    let existing_alive = state.discovered.get(&key).map(|svc| svc.is_alive());
+    let is_new = existing_alive.is_none();
     state.discovered.insert(
         key,
         DiscoveredService {
@@ -227,13 +228,17 @@ pub fn handle_offer(
         entry.ttl
     );
 
-    if is_new {
+    // An expired entry that the periodic purge has not removed yet does not resolve
+    // finds (see client::handle_find), so its refresh must notify pending finds.
+    if existing_alive != Some(true) {
         actions.push(Action::NotifyFound {
             key,
             endpoints: offered_endpoints,
             sd_endpoint: from,
         });
+    }
 
+    if is_new {
         // Emit SD event to monitors
         actions.push(Action::EmitSdEvent {
             event: crate::SdEvent::ServiceAvailable {
