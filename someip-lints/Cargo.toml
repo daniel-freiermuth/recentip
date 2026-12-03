@@ -13,6 +13,8 @@ dylint_linting = "6.4.0"
 
 [dev-dependencies]
 dylint_testing = "6.4.0"
+# Lets `examples/real_someip.rs` run the lint against the real `recentip::SomeIp`.
+recentip = { path = ".." }
 
 [package.metadata.rust-analyzer]
 # Prevents rust-analyzer from loading this crate as a normal library

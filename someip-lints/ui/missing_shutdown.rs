@@ -1,16 +1,18 @@
-// Test: creating a Runtime without calling shutdown() should trigger a warning.
+// Test: creating a `recentip::SomeIp` runtime without calling shutdown() should trigger a warning.
 
-struct Runtime;
+mod recentip {
+    pub struct SomeIp;
 
-impl Runtime {
-    fn new() -> Self {
-        Runtime
+    impl SomeIp {
+        pub fn new() -> Self {
+            SomeIp
+        }
+
+        pub fn shutdown(self) {}
     }
-
-    fn shutdown(self) {}
 }
 
 fn main() {
-    let runtime = Runtime::new();
+    let runtime = recentip::SomeIp::new();
     let _ = &runtime;
 }

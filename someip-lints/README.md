@@ -8,12 +8,12 @@ Custom Clippy-style lints for the `someip-runtime` library.
 
 **Default level:** `warn`
 
-Checks for `someip_runtime::Runtime` variables that are dropped without
+Checks for `recentip::SomeIp` variables that are dropped without
 explicitly calling `.shutdown().await`.
 
 #### Why is this bad?
 
-Dropping a `Runtime` without calling `shutdown()` may cause pending RPC
+Dropping a `SomeIp` without calling `shutdown()` may cause pending RPC
 responses to be lost. The runtime task may be terminated before outgoing
 messages have been sent.
 
