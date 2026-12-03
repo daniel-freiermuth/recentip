@@ -116,6 +116,10 @@ Items not yet scheduled:
 - Flaky (1 failure in 56 local stress iterations): `tcp_binding::server_detects_client_reboot_clears_subscriptions_port_reuse` — turmoil can deliver the wire client's post-reboot SD Subscribes (session 1, then 2) out of order; the server sees session 2 → 1, detects a reboot after the fresh connections exist and closes SERVICE3's new TCP connection ("SERVICE3 TCP connection closed unexpectedly!"). Fix ordering in the test (await SERVICE2's ACK before subscribing SERVICE3, or one SD message with both entries)
 - `OfferedService::drop` (`StopFind`, `src/handles/client/proxy.rs`) and `ServiceOffering::drop` (`StopOffer`, `src/handles/server/offering.rs`) still `try_send` on the bounded 64-slot command channel and only log on `Full`; on a current-thread runtime, dropping more than 64 handles at once loses the command (a lost `StopOffer` keeps the service offered). `Subscription::drop` was moved to the unbounded `unsubscribe_tx` channel for the same reason
 - Dropping a `ServiceOffering` and re-offering at once on the same fixed `tcp_port` fails with `AddrInUse` about every other time (measured 100/200 on real sockets): `StopOffer` only drops the sender of the TCP server task, which releases the listener later. Do for TCP what `reclaim_udp_rpc_socket` (`src/runtime/server.rs`) does for UDP: take over a listener that a pending response keeps open, or await its task; check whether pending responses keep the TCP listener open as they do the UDP socket
+- `ConnectionSender` (`src/tcp.rs`) waits up to `STALLED_CONNECTION_TIMEOUT` (1 s) without progress once per stall of a TCP peer before dropping its notifications/requests; K peers stalling at once delay every connection on a server port (and, once the 100-slot send queue is full, the event loop) by about K seconds. A peer that reads slowly but steadily still holds up the server port's routing task as long as its queue stays full (lossless backpressure, as before); a per-connection overflow policy for slow readers would need a decision on how much to buffer
+- Stall-detection granularity: `TcpStream::limit_unsent_data` (`TCP_NOTSENT_LOWAT` 128 KiB) only exists on Linux/Android; on QNX and other targets a slow but steady TCP reader is detected by the kernel's own send-buffer wakeup step and can be counted as stalled while reading. Check what QNX io-sock offers (and whether `SO_SNDBUF` limits would be acceptable there); the 64 KiB/s bound on Linux is also a fixed choice
+- The library has no call timeout: a TCP response never sent by a server (or a UDP response lost) leaves `proxy.call()` waiting forever. TCP requests that cannot be sent now fail their call (`client::fail_unsent_call`); UDP send failures still only log
+- After a TCP connection to a subscriber closes (reboot-triggered close, peer FIN/RST), nothing re-establishes the subscription: the client does not resubscribe, and the server accepts offer-triggered renewals for the old endpoint without checking that a TCP connection exists (`src/runtime/sd.rs` renew path), so the subscription never expires, never gets an event again, and every notify logs `No TCP connection for peer` (`src/tcp.rs`) at warn level. Spec path: NACK such a Subscribe, client restarts the TCP connection on NACK (feat_req_someipsd_869)
 
 ---
 
@@ -123,7 +127,7 @@ Items not yet scheduled:
 
 | Category | Status |
 |----------|--------|
-| **Total tests** | 547 pass, 11 skipped (nextest) |
+| **Total tests** | 591 (590 pass + flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
 | **Ignored (stubs)** | 9 TP tests, needs implementation |
 | **Ignored (design choice)** | 1 test (`subscribe_to_unknown_eventgroup_should_nack`) |
 | **Ignored (network)** | 1 test (`udp_events_real_network`) |
