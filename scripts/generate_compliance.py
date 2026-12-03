@@ -70,12 +70,14 @@ def generate_compliance_md(
     by_source = {}
     for req in requirements.values():
         if req.source_file not in by_source:
-            by_source[req.source_file] = {"total": 0, "covered": 0, "info": 0}
+            by_source[req.source_file] = {"total": 0, "covered": 0, "covered_testable": 0, "info": 0}
         by_source[req.source_file]["total"] += 1
         if req.reqtype == "Information":
             by_source[req.source_file]["info"] += 1
         if req.id in req_to_tests:
             by_source[req.source_file]["covered"] += 1
+            if req.reqtype == "Requirement":
+                by_source[req.source_file]["covered_testable"] += 1
     
     # Calculate coverage stats
     testable_count = sum(1 for r in requirements.values() if r.reqtype == 'Requirement')
@@ -113,7 +115,7 @@ def generate_compliance_md(
     
     for source, stats in sorted(by_source.items()):
         testable = stats["total"] - stats["info"]
-        pct = (stats["covered"] / testable * 100) if testable > 0 else 0
+        pct = (stats["covered_testable"] / testable * 100) if testable > 0 else 0
         lines.append(
             f"| {source} | {stats['total']} | {stats['covered']} | {stats['info']} | {pct:.1f}% |"
         )
