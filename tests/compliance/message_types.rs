@@ -74,13 +74,12 @@ fn request_receives_response_type() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Call should get response
         let method = MethodId::new(0x0001).unwrap();
@@ -138,13 +137,12 @@ fn request_can_receive_error_type() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Call should get error response
         let method = MethodId::new(0x0001).unwrap();
@@ -206,13 +204,12 @@ fn request_no_return_receives_no_response() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Fire-and-forget returns immediately (no response expected)
         let method = MethodId::new(0x0001).unwrap();
@@ -275,13 +272,12 @@ fn server_sends_notification_type() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Subscribe to eventgroup
         let eventgroup = EventgroupId::new(1).unwrap();

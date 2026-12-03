@@ -40,8 +40,19 @@ exclude_globs = [
     "src/internals.rs",
 ]
 
+# Exclude mutants that every test they affect detects only by hanging, so
+# cargo-mutants can report them as TIMEOUT at best, never as caught:
+# - A connection writer queue that hands out an empty message without waiting
+#   makes the connection task spin without ever yielding. Every TCP test,
+#   turmoil or real sockets, then blocks its runtime thread for good, and
+#   nextest waits for running tests even after another one failed.
+exclude_re = [
+    'replace ConnectionReceiver::recv -> Option<Bytes> with Some\(Default::default\(\)\)',
+]
+
 # Skip calls to these functions — mutations in logging/tracing
-# arguments are noise (tests don't assert on log output).
+# arguments are noise (tests assert at most on how often something is
+# logged, never on what).
 skip_calls = [
     "tracing::debug",
     "tracing::info",

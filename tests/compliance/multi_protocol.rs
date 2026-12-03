@@ -27,7 +27,6 @@
 //!
 //! Run with: cargo nextest run --features turmoil multi_protocol
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::handle::ServiceEvent;
 use recentip::prelude::*;
 
@@ -87,10 +86,8 @@ fn client_talks_to_tcp_and_udp_services() {
         let tcp_calls = Arc::clone(&tcp_calls_server);
 
         async move {
-            let tcp_runtime = recentip::configure()
+            let tcp_runtime = crate::helpers::turmoil_builder("tcp_server")
                 .preferred_transport(Transport::Tcp)
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_server")))
                 .start_turmoil()
                 .await
                 .unwrap();
@@ -122,10 +119,8 @@ fn client_talks_to_tcp_and_udp_services() {
         let udp_calls = Arc::clone(&udp_calls_server);
 
         async move {
-            let udp_runtime = recentip::configure()
+            let udp_runtime = crate::helpers::turmoil_builder("udp_server")
                 .preferred_transport(Transport::Udp)
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("udp_server")))
                 .start_turmoil()
                 .await
                 .unwrap();
@@ -158,10 +153,8 @@ fn client_talks_to_tcp_and_udp_services() {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Client with UDP preference (will use TCP for TcpService based on SD)
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -260,10 +253,8 @@ fn mixed_transport_event_delivery() {
 
     // TCP Server
     sim.host("tcp_server", || async move {
-        let tcp_runtime = recentip::configure()
+        let tcp_runtime = crate::helpers::turmoil_builder("tcp_server")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_server")))
             .start_turmoil()
             .await
             .unwrap();
@@ -317,10 +308,8 @@ fn mixed_transport_event_delivery() {
 
     // UDP Server
     sim.host("udp_server", || async move {
-        let udp_runtime = recentip::configure()
+        let udp_runtime = crate::helpers::turmoil_builder("udp_server")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("udp_server")))
             .start_turmoil()
             .await
             .unwrap();
@@ -485,10 +474,8 @@ fn client_uses_advertised_transport() {
 
     // TCP-only server
     sim.host("tcp_server", || async {
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("tcp_server")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_server")))
             .start_turmoil()
             .await
             .unwrap();
@@ -518,10 +505,8 @@ fn client_uses_advertised_transport() {
 
     // UDP-only server
     sim.host("udp_server", || async {
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("udp_server")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("udp_server")))
             .start_turmoil()
             .await
             .unwrap();
@@ -554,10 +539,8 @@ fn client_uses_advertised_transport() {
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         // Use UDP as default transport
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -644,10 +627,8 @@ fn concurrent_calls_different_transports() {
         let total_calls = Arc::clone(&total_calls_server);
 
         async move {
-            let tcp_runtime = recentip::configure()
+            let tcp_runtime = crate::helpers::turmoil_builder("tcp_server")
                 .preferred_transport(Transport::Tcp)
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_server")))
                 .start_turmoil()
                 .await
                 .unwrap();
@@ -677,10 +658,8 @@ fn concurrent_calls_different_transports() {
         let total_calls = Arc::clone(&total_calls_server2);
 
         async move {
-            let udp_runtime = recentip::configure()
+            let udp_runtime = crate::helpers::turmoil_builder("udp_server")
                 .preferred_transport(Transport::Udp)
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("udp_server")))
                 .start_turmoil()
                 .await
                 .unwrap();
@@ -793,10 +772,8 @@ fn udp_client_calls_tcp_server() {
 
     // TCP Server
     sim.host("tcp_server", || async {
-        let tcp_runtime = recentip::configure()
+        let tcp_runtime = crate::helpers::turmoil_builder("tcp_server")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_server")))
             .start_turmoil()
             .await
             .unwrap();
@@ -842,10 +819,7 @@ fn udp_client_calls_tcp_server() {
             .instance(InstanceId::Id(0x0001));
         eprintln!("[client] Waiting for TCP service discovery...");
 
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(proxy).await;
 
         eprintln!("[client] TCP service discovered, making call...");
 
@@ -886,10 +860,8 @@ fn tcp_client_calls_tcp_server() {
 
     // TCP Server
     sim.host("tcp_server", || async {
-        let tcp_runtime = recentip::configure()
+        let tcp_runtime = crate::helpers::turmoil_builder("tcp_server")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_server")))
             .start_turmoil()
             .await
             .unwrap();
@@ -926,10 +898,8 @@ fn tcp_client_calls_tcp_server() {
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         // Client also uses TCP config
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("tcp_client")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -941,10 +911,7 @@ fn tcp_client_calls_tcp_server() {
             .instance(InstanceId::Id(0x0001));
         eprintln!("[client] Waiting for TCP service discovery...");
 
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(proxy).await;
 
         eprintln!("[client] TCP service discovered, making call...");
 
@@ -1035,10 +1002,8 @@ fn client_prefers_udp_but_connects_to_tcp_only_service() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Client prefers UDP, but server only offers TCP
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1046,13 +1011,12 @@ fn client_prefers_udp_but_connects_to_tcp_only_service() {
         eprintln!("[client] Runtime started with preferred_transport=UDP");
 
         // Find and call the TCP-only service
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!(
             "[client] Service discovered at {:?} via {:?}",
@@ -1146,10 +1110,8 @@ fn client_prefers_tcp_but_connects_to_udp_only_service() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Client prefers TCP, but server only offers UDP
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1157,13 +1119,12 @@ fn client_prefers_tcp_but_connects_to_udp_only_service() {
         eprintln!("[client] Runtime started with preferred_transport=TCP");
 
         // Find and call the UDP-only service
-        let proxy = runtime
-            .find(UDP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(UDP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         assert_eq!(
             proxy.transport().unwrap(),
@@ -1280,10 +1241,8 @@ fn client_prefers_udp_subscribes_to_udp_only_service_pubsub() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1291,13 +1250,12 @@ fn client_prefers_udp_subscribes_to_udp_only_service_pubsub() {
         eprintln!("[client] Runtime started with preferred_transport=UDP");
 
         // Find and subscribe to UDP service
-        let proxy = runtime
-            .find(UDP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(UDP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered, subscribing...");
 
@@ -1425,10 +1383,8 @@ fn client_prefers_tcp_subscribes_to_udp_only_service_pubsub() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Client prefers TCP, but server only offers UDP
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1436,13 +1392,12 @@ fn client_prefers_tcp_subscribes_to_udp_only_service_pubsub() {
         eprintln!("[client] Runtime started with preferred_transport=TCP");
 
         // Find and subscribe to UDP-only service
-        let proxy = runtime
-            .find(UDP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(UDP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered (should be UDP endpoint despite TCP preference)");
         assert_eq!(
@@ -1571,10 +1526,8 @@ fn client_prefers_udp_subscribes_to_tcp_only_service_pubsub() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Client prefers UDP, but server only offers TCP
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1582,13 +1535,12 @@ fn client_prefers_udp_subscribes_to_tcp_only_service_pubsub() {
         eprintln!("[client] Runtime started with preferred_transport=UDP");
 
         // Find and subscribe to TCP-only service
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered (should be TCP endpoint despite UDP preference)");
 
@@ -1710,23 +1662,20 @@ fn preferred_transport_respected_when_both_available() {
     sim.client("tcp_client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("tcp_client")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_client")))
             .start_turmoil()
             .await
             .unwrap();
 
         eprintln!("[tcp_client] Runtime started with preferred_transport=TCP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Verify preferred transport is used
         assert_eq!(
@@ -1759,23 +1708,20 @@ fn preferred_transport_respected_when_both_available() {
     sim.client("udp_client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("udp_client")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("udp_client")))
             .start_turmoil()
             .await
             .unwrap();
 
         eprintln!("[udp_client] Runtime started with preferred_transport=UDP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Verify preferred transport is used
         assert_eq!(
@@ -1925,23 +1871,20 @@ fn preferred_transport_respected_for_pubsub_when_both_available() {
     sim.client("tcp_client", async {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("tcp_client")
             .preferred_transport(Transport::Tcp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("tcp_client")))
             .start_turmoil()
             .await
             .unwrap();
 
         eprintln!("[tcp_client] Runtime started with preferred_transport=TCP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -1966,23 +1909,20 @@ fn preferred_transport_respected_for_pubsub_when_both_available() {
     sim.client("udp_client", async {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("udp_client")
             .preferred_transport(Transport::Udp)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("udp_client")))
             .start_turmoil()
             .await
             .unwrap();
 
         eprintln!("[udp_client] Runtime started with preferred_transport=UDP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -2070,10 +2010,8 @@ fn handle_call_ignores_preferred_transport_for_dual_stack() {
     sim.client("udp_client", async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("udp_client")
             .preferred_transport(Transport::Udp) // CLIENT PREFERS UDP!
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("udp_client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -2081,13 +2019,12 @@ fn handle_call_ignores_preferred_transport_for_dual_stack() {
         eprintln!("[client] Runtime with preferred_transport=UDP");
 
         // Discover the dual-stack service
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered, making call...");
 

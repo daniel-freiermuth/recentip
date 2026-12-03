@@ -15,7 +15,6 @@ use super::helpers::{
     TEST_SERVICE_ID, build_sd_offer_dual_stack_with_session, build_sd_offer_tcp_only,
     build_sd_offer_with_session, build_sd_subscribe_ack_with_session, covers, parse_sd_message,
 };
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::prelude::*;
 
 use std::net::SocketAddr;
@@ -149,22 +148,19 @@ fn subscribe_format_udp_only_cyclic_offers() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .subscribe_ttl(5) // Short TTL so we can see renewals
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
 
         // Discover and subscribe
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered");
 
@@ -313,22 +309,19 @@ fn subscribe_format_tcp_only_cyclic_offers() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(recentip::Transport::Tcp)
             .subscribe_ttl(5)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered via TCP");
 
@@ -457,22 +450,19 @@ fn subscribe_format_dual_stack_client_prefers_udp() {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Default config prefers UDP
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(recentip::Transport::Udp)
             .subscribe_ttl(5)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let _subscription =
@@ -613,22 +603,19 @@ fn subscribe_format_dual_stack_client_prefers_tcp() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(recentip::Transport::Tcp)
             .subscribe_ttl(5)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let _subscription =
@@ -760,22 +747,19 @@ fn subscribe_format_client_adapts_to_available_transport() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(recentip::Transport::Tcp) // Prefers TCP!
             .subscribe_ttl(5)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Verify the proxy detected UDP transport despite TCP preference
         assert_eq!(
@@ -1081,13 +1065,12 @@ fn subscribe_reuses_endpoint_port_after_resubscribe() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered");
 
@@ -1423,21 +1406,18 @@ fn subscribe_tcp_reuses_endpoint_port_after_resubscribe() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+        let runtime = crate::helpers::turmoil_builder("client")
             .preferred_transport(recentip::Transport::Tcp)
             .start_turmoil()
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] TCP service discovered");
 

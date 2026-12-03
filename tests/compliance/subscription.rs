@@ -4,7 +4,6 @@
 //!
 //! Reference: someip-sd.rst (Eventgroup entries and subscription handling)
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::handle::ServiceEvent;
 use recentip::prelude::*;
 
@@ -85,11 +84,7 @@ fn subscribe_and_receive_events() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
 
         // Subscribe to eventgroup
         let eventgroup = EventgroupId::new(0x0001).unwrap();
@@ -163,11 +158,7 @@ fn subscribe_receives_ack() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
 
@@ -251,11 +242,7 @@ fn unsubscribe_on_drop() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
 
@@ -299,109 +286,17 @@ fn unsubscribe_on_drop() {
 #[test_log::test]
 fn subscribe_multiple_eventgroups() {
     covers!(feat_req_someipsd_109);
-
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(30))
-        .build();
-
-    let executed = Arc::new(Mutex::new(false));
-    let exec_flag = Arc::clone(&executed);
-
-    let flag = Arc::clone(&exec_flag);
-    sim.client("server", async move {
-        let runtime = crate::helpers::start_turmoil_runtime("server").await;
-
-        let offering = runtime
-            .offer(EVENT_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(EVENT_SERVICE_VERSION.0, EVENT_SERVICE_VERSION.1)
-            .udp()
-            .start()
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-
-        // Send to different eventgroups with different event IDs
-        let eg1 = EventgroupId::new(0x0001).unwrap();
-        let eg2 = EventgroupId::new(0x0002).unwrap();
-        let event_id1 = EventId::new(0x8001).unwrap();
-        let event_id2 = EventId::new(0x8002).unwrap();
-        let event_handle1 = offering
-            .event(event_id1)
-            .eventgroup(eg1)
-            .create()
-            .await
-            .unwrap();
-        let event_handle2 = offering
-            .event(event_id2)
-            .eventgroup(eg2)
-            .create()
-            .await
-            .unwrap();
-
-        event_handle1.notify(b"group1_event").await.unwrap();
-        event_handle2.notify(b"group2_event").await.unwrap();
-
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        *flag.lock().unwrap() = true;
-        Ok(())
-    });
-
-    sim.client("client", async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let runtime = crate::helpers::start_turmoil_runtime("client").await;
-
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
-
-        // Subscribe to both eventgroups
-        let eg1 = EventgroupId::new(0x0001).unwrap();
-        let eg2 = EventgroupId::new(0x0002).unwrap();
-
-        let mut sub1 = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eg1))
-            .await
-            .expect("Sub1 timeout")
-            .expect("Sub1 should succeed");
-
-        let mut sub2 = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eg2))
-            .await
-            .expect("Sub2 timeout")
-            .expect("Sub2 should succeed");
-
-        // Receive from both subscriptions
-        // With per-subscription UDP sockets, each subscription receives only events
-        // for its eventgroup (proper isolation per SOME/IP spec)
-        let event1 = tokio::time::timeout(Duration::from_secs(5), sub1.next())
-            .await
-            .expect("Event1 timeout");
-        let event2 = tokio::time::timeout(Duration::from_secs(5), sub2.next())
-            .await
-            .expect("Event2 timeout");
-
-        // Verify both events were received
-        assert!(event1.is_some());
-        assert!(event2.is_some());
-
-        // Each subscription receives only its eventgroup's events
-        assert_eq!(event1.unwrap().payload.as_ref(), b"group1_event");
-        assert_eq!(event2.unwrap().payload.as_ref(), b"group2_event");
-
-        Ok(())
-    });
-
-    sim.run().unwrap();
-    assert!(*executed.lock().unwrap(), "Test should have executed");
+    subscribe_multiple_eventgroups_over(Transport::Udp);
 }
 
 /// TCP variant: Multiple eventgroups can be subscribed over TCP
 #[test_log::test]
 fn subscribe_multiple_eventgroups_tcp() {
     covers!(feat_req_someipsd_109);
+    subscribe_multiple_eventgroups_over(Transport::Tcp);
+}
 
+fn subscribe_multiple_eventgroups_over(transport: Transport) {
     let mut sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(30))
         .build();
@@ -413,13 +308,16 @@ fn subscribe_multiple_eventgroups_tcp() {
     sim.client("server", async move {
         let runtime = crate::helpers::start_turmoil_runtime("server").await;
 
-        let offering = runtime
+        let offer = runtime
             .offer(EVENT_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(EVENT_SERVICE_VERSION.0, EVENT_SERVICE_VERSION.1)
-            .tcp()
-            .start()
-            .await
-            .unwrap();
+            .version(EVENT_SERVICE_VERSION.0, EVENT_SERVICE_VERSION.1);
+        let offering = match transport {
+            Transport::Udp => offer.udp(),
+            Transport::Tcp => offer.tcp(),
+        }
+        .start()
+        .await
+        .unwrap();
 
         tokio::time::sleep(Duration::from_millis(1000)).await;
 
@@ -454,11 +352,7 @@ fn subscribe_multiple_eventgroups_tcp() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
 
         // Subscribe to both eventgroups
         let eg1 = EventgroupId::new(0x0001).unwrap();
@@ -474,9 +368,9 @@ fn subscribe_multiple_eventgroups_tcp() {
             .expect("Sub2 timeout")
             .expect("Sub2 should succeed");
 
-        // Receive from both subscriptions
-        // With TCP, each subscription to a different eventgroup uses a separate connection
-        // (conn_key), so events are properly routed to the correct subscription
+        // Receive from both subscriptions. Each subscription receives only events
+        // for its eventgroup (proper isolation per SOME/IP spec): UDP uses
+        // per-subscription sockets, TCP a separate connection (conn_key) per eventgroup.
         let event1 = tokio::time::timeout(Duration::from_secs(5), sub1.next())
             .await
             .expect("Event1 timeout");
@@ -553,11 +447,7 @@ fn event_id_has_high_bit() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -665,11 +555,7 @@ fn mixed_rpc_and_events() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
 
         // Subscribe to events
         let eventgroup = EventgroupId::new(0x0001).unwrap();
@@ -763,10 +649,7 @@ fn multi_eventgroup_subscription_lifecycle() {
         async move {
             let runtime = tokio::time::timeout(
                 Duration::from_secs(5),
-                recentip::configure()
-                    .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                    .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
-                    .start_turmoil(),
+                crate::helpers::turmoil_builder("server").start_turmoil(),
             )
             .await
             .expect("Timeout starting UDP server runtime")
@@ -907,20 +790,14 @@ fn multi_eventgroup_subscription_lifecycle() {
 
         let runtime = tokio::time::timeout(
             Duration::from_secs(5),
-            recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+            crate::helpers::turmoil_builder("client")
                 .start_turmoil(),
         )
         .await
         .expect("Timeout starting UDP client runtime")
         .unwrap();
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
         tracing::info!("[client] Service discovered");
 
         let eg1 = EventgroupId::new(0x0001).unwrap();
@@ -1148,10 +1025,7 @@ fn multi_eventgroup_subscription_lifecycle_tcp() {
         async move {
             let runtime = tokio::time::timeout(
                 Duration::from_secs(5),
-                recentip::configure()
-                    .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                    .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
-                    .start_turmoil(),
+                crate::helpers::turmoil_builder("server").start_turmoil(),
             )
             .await
             .expect("Timeout starting TCP server runtime")
@@ -1343,9 +1217,7 @@ fn multi_eventgroup_subscription_lifecycle_tcp() {
     sim.client("client", async move {
         let runtime = tokio::time::timeout(
             Duration::from_secs(5),
-            recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+            crate::helpers::turmoil_builder("client")
                 .preferred_transport(recentip::Transport::Tcp)
                 .start_turmoil(),
         )
@@ -1353,11 +1225,7 @@ fn multi_eventgroup_subscription_lifecycle_tcp() {
         .expect("Timeout starting client runtime")
         .unwrap();
 
-        let proxy = runtime.find(EVENT_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(EVENT_SERVICE_ID)).await;
         tracing::info!("[tcp_client] Service discovered via TCP");
 
         let eg1 = EventgroupId::new(0x0001).unwrap();

@@ -759,7 +759,7 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
     );
 }
 
-/// Handle `Command::Unsubscribe`
+/// Handle the unsubscribe of one eventgroup of a dropped `Subscription`
 pub fn handle_unsubscribe(
     service_id: crate::ServiceId,
     instance_id: crate::InstanceId,
@@ -953,6 +953,27 @@ pub fn handle_incoming_response(header: &Header, payload: Bytes, state: &mut Run
     }
 }
 
+/// Fail the pending call of `request`, which could not be sent, so that its
+/// caller does not wait for a response that cannot come.
+///
+/// A request without a pending call (fire-and-forget) is left alone.
+pub fn fail_unsent_call(
+    request: &[u8],
+    error: crate::error::Error,
+    pending_calls: &mut std::collections::HashMap<CallKey, PendingCall>,
+) {
+    let Some(header) = Header::parse(&mut &*request) else {
+        return;
+    };
+    let call_key = CallKey {
+        client_id: header.client_id,
+        session_id: header.session_id,
+    };
+    if let Some(pending) = pending_calls.remove(&call_key) {
+        let _ = pending.response.send(Err(error));
+    }
+}
+
 /// Handle an incoming notification (event)
 pub fn handle_incoming_notification(
     header: &Header,
@@ -1097,6 +1118,40 @@ pub fn build_fire_and_forget(
 #[cfg(test)]
 mod tests {
     use super::DroppedEventTracker;
+    use super::{CallKey, PendingCall, build_request, fail_unsent_call};
+    use std::collections::HashMap;
+
+    /// A request that could not be sent fails its call instead of leaving the
+    /// caller waiting for a response forever; other calls stay pending.
+    #[test]
+    fn unsent_request_fails_only_its_own_call() {
+        let mut pending_calls = HashMap::new();
+        let (unsent_tx, mut unsent_rx) = tokio::sync::oneshot::channel();
+        let (other_tx, mut other_rx) = tokio::sync::oneshot::channel();
+        let unsent = CallKey {
+            client_id: 0x0001,
+            session_id: 0x0007,
+        };
+        let other = CallKey {
+            client_id: 0x0001,
+            session_id: 0x0008,
+        };
+        pending_calls.insert(
+            unsent,
+            PendingCall {
+                response: unsent_tx,
+            },
+        );
+        pending_calls.insert(other, PendingCall { response: other_tx });
+
+        let request = build_request(0x1234, 0x0001, 0x0001, 0x0007, 1, b"payload");
+        let error = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        fail_unsent_call(&request, error.into(), &mut pending_calls);
+
+        assert!(matches!(unsent_rx.try_recv(), Ok(Err(_))));
+        assert!(other_rx.try_recv().is_err(), "other call must stay pending");
+        assert_eq!(pending_calls.keys().collect::<Vec<_>>(), vec![&other]);
+    }
 
     #[test]
     fn dropped_event_tracker_reports_backlog_start_once() {

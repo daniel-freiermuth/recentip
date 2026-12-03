@@ -76,11 +76,7 @@ fn no_error_response_for_events() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -149,11 +145,7 @@ fn no_error_response_for_fire_and_forget() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         // Send fire&forget - no response expected
         proxy
@@ -279,11 +271,7 @@ fn server_returns_various_error_codes() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         // First call - expect MalformedMessage
         let result1 = tokio::time::timeout(
@@ -403,10 +391,7 @@ fn service_specific_error_code_reaches_client() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = tokio::time::timeout(Duration::from_secs(5), runtime.find(TEST_SERVICE_ID))
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let response = tokio::time::timeout(
             Duration::from_secs(5),
@@ -470,7 +455,7 @@ fn parse_sd_message(data: &[u8]) -> Option<(recentip::wire::Header, recentip::wi
 /// fields of the header from the request.
 #[test_log::test]
 fn error_response_copies_request_header() {
-    use bytes::{BufMut, BytesMut};
+    use crate::wire_format::helpers::SomeIpPacketBuilder;
     use recentip::handle::ServiceEvent;
     use recentip::prelude::*;
     use recentip::wire::MessageType;
@@ -563,17 +548,11 @@ fn error_response_copies_request_header() {
         let rpc_socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         // Send a request
-        let mut request = BytesMut::with_capacity(24);
-        request.put_u16(0x1234); // Service ID
-        request.put_u16(0x0001); // Method ID
-        request.put_u32(0x00000010); // Length = 16 (8 header tail + 8 payload)
-        request.put_u16(0x0042); // Client ID
-        request.put_u16(0x1337); // Session ID
-        request.put_u8(0x01); // Protocol Version
-        request.put_u8(0x01); // Interface Version
-        request.put_u8(0x00); // Message Type = REQUEST
-        request.put_u8(0x00); // Return Code
-        request.put_slice(b"testdata"); // 8 bytes payload
+        let request = SomeIpPacketBuilder::request(0x1234, 0x0001)
+            .client_id(0x0042)
+            .session_id(0x1337)
+            .payload(b"testdata")
+            .build();
 
         rpc_socket.send_to(&request, server_addr).await?;
 
@@ -642,7 +621,7 @@ fn error_response_copies_request_header() {
 /// the error response must use message type 0x81 instead of 0x80.
 #[test_log::test]
 fn exception_message_type_when_configured() {
-    use bytes::{BufMut, BytesMut};
+    use crate::wire_format::helpers::SomeIpPacketBuilder;
     use recentip::handle::ServiceEvent;
     use recentip::prelude::*;
     use recentip::wire::MessageType;
@@ -736,17 +715,11 @@ fn exception_message_type_when_configured() {
         let rpc_socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         // Send request to method 0x0001 (configured for EXCEPTION)
-        let mut request = BytesMut::with_capacity(24);
-        request.put_u16(0x1234); // Service ID
-        request.put_u16(0x0001); // Method ID - configured for EXCEPTION
-        request.put_u32(0x00000010); // Length = 16
-        request.put_u16(0x0042); // Client ID
-        request.put_u16(0x1337); // Session ID
-        request.put_u8(0x01); // Protocol Version
-        request.put_u8(0x01); // Interface Version
-        request.put_u8(0x00); // Message Type = REQUEST
-        request.put_u8(0x00); // Return Code
-        request.put_slice(b"testdata"); // 8 bytes payload
+        let request = SomeIpPacketBuilder::request(0x1234, 0x0001)
+            .client_id(0x0042)
+            .session_id(0x1337)
+            .payload(b"testdata")
+            .build();
 
         rpc_socket.send_to(&request, server_addr).await?;
 
@@ -787,7 +760,7 @@ fn exception_message_type_when_configured() {
 /// each method should use the appropriate message type.
 #[test_log::test]
 fn mixed_exception_config_per_method() {
-    use bytes::{BufMut, BytesMut};
+    use crate::wire_format::helpers::SomeIpPacketBuilder;
     use recentip::handle::ServiceEvent;
     use recentip::prelude::*;
     use recentip::wire::MessageType;
@@ -878,17 +851,11 @@ fn mixed_exception_config_per_method() {
         let rpc_socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         // Test 1: Method 0x0001 (configured for EXCEPTION) should get 0x81
-        let mut request1 = BytesMut::with_capacity(24);
-        request1.put_u16(0x1234);
-        request1.put_u16(0x0001); // Method configured for EXCEPTION
-        request1.put_u32(0x00000010);
-        request1.put_u16(0x0001);
-        request1.put_u16(0x0001);
-        request1.put_u8(0x01);
-        request1.put_u8(0x01);
-        request1.put_u8(0x00);
-        request1.put_u8(0x00);
-        request1.put_slice(b"testdata");
+        let request1 = SomeIpPacketBuilder::request(0x1234, 0x0001) // Method configured for EXCEPTION
+            .client_id(0x0001)
+            .session_id(0x0001)
+            .payload(b"testdata")
+            .build();
 
         rpc_socket.send_to(&request1, server_addr).await?;
 
@@ -910,17 +877,11 @@ fn mixed_exception_config_per_method() {
         }
 
         // Test 2: Method 0x0002 (NOT configured) should get 0x80
-        let mut request2 = BytesMut::with_capacity(24);
-        request2.put_u16(0x1234);
-        request2.put_u16(0x0002); // Method NOT configured for EXCEPTION
-        request2.put_u32(0x00000010);
-        request2.put_u16(0x0001);
-        request2.put_u16(0x0002);
-        request2.put_u8(0x01);
-        request2.put_u8(0x01);
-        request2.put_u8(0x00);
-        request2.put_u8(0x00);
-        request2.put_slice(b"testdata");
+        let request2 = SomeIpPacketBuilder::request(0x1234, 0x0002) // Method NOT configured for EXCEPTION
+            .client_id(0x0001)
+            .session_id(0x0002)
+            .payload(b"testdata")
+            .build();
 
         rpc_socket.send_to(&request2, server_addr).await?;
 
@@ -958,7 +919,7 @@ fn mixed_exception_config_per_method() {
 /// it uses RESPONSE with error code since there's no method config available.
 #[test_log::test]
 fn internal_unknown_service_error_uses_response() {
-    use bytes::{BufMut, BytesMut};
+    use crate::wire_format::helpers::SomeIpPacketBuilder;
     use recentip::prelude::*;
     use recentip::wire::MessageType;
     use std::net::SocketAddr;
@@ -1032,17 +993,11 @@ fn internal_unknown_service_error_uses_response() {
         let rpc_socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         // Send request for WRONG service ID (0x9999 instead of 0x1234)
-        let mut request = BytesMut::with_capacity(24);
-        request.put_u16(0x9999); // WRONG Service ID - runtime will return UNKNOWN_SERVICE
-        request.put_u16(0x0001);
-        request.put_u32(0x00000010);
-        request.put_u16(0x0001);
-        request.put_u16(0x0001);
-        request.put_u8(0x01);
-        request.put_u8(0x01);
-        request.put_u8(0x00);
-        request.put_u8(0x00);
-        request.put_slice(b"testdata");
+        let request = SomeIpPacketBuilder::request(0x9999, 0x0001)
+            .client_id(0x0001)
+            .session_id(0x0001)
+            .payload(b"testdata")
+            .build();
 
         rpc_socket.send_to(&request, server_addr).await?;
 
@@ -1286,19 +1241,13 @@ fn uses_known_protocol_version() {
         let rpc_socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         for i in 0..3 {
-            use bytes::{BufMut, BytesMut};
+            use crate::wire_format::helpers::SomeIpPacketBuilder;
 
-            let mut request = BytesMut::with_capacity(24);
-            request.put_u16(0x1234); // Service ID
-            request.put_u16(0x0001); // Method ID
-            request.put_u32(0x00000010); // Length = 16
-            request.put_u16(0x0001); // Client ID
-            request.put_u16(i as u16); // Session ID
-            request.put_u8(0x01); // Protocol Version
-            request.put_u8(0x01); // Interface Version
-            request.put_u8(0x00); // Message Type = REQUEST
-            request.put_u8(0x00); // Return Code
-            request.put_slice(b"testdata"); // 8 bytes payload
+            let request = SomeIpPacketBuilder::request(0x1234, 0x0001)
+                .client_id(0x0001)
+                .session_id(i as u16)
+                .payload(b"testdata")
+                .build();
 
             rpc_socket.send_to(&request, server_addr).await?;
 
@@ -1341,7 +1290,7 @@ fn uses_known_protocol_version() {
 /// may either ignore it or respond with E_WRONG_PROTOCOL_VERSION.
 #[test_log::test]
 fn wrong_protocol_version_returns_error() {
-    use bytes::{BufMut, BytesMut};
+    use crate::wire_format::helpers::SomeIpPacketBuilder;
     use recentip::prelude::*;
     use recentip::wire::MessageType;
     use std::net::SocketAddr;
@@ -1424,17 +1373,12 @@ fn wrong_protocol_version_returns_error() {
         let socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         // Create request with wrong protocol version
-        let mut bad_request = BytesMut::with_capacity(24);
-        bad_request.put_u16(0x1234); // Service ID
-        bad_request.put_u16(0x0001); // Method ID
-        bad_request.put_u32(0x00000010); // Length = 16
-        bad_request.put_u16(0x0001); // Client ID
-        bad_request.put_u16(0x0001); // Session ID
-        bad_request.put_u8(0x99); // Wrong Protocol Version (should be 0x01)
-        bad_request.put_u8(0x01); // Interface Version
-        bad_request.put_u8(0x00); // Message Type = REQUEST
-        bad_request.put_u8(0x00); // Return Code
-        bad_request.put_slice(b"testdata"); // 8 bytes payload
+        let bad_request = SomeIpPacketBuilder::request(0x1234, 0x0001)
+            .client_id(0x0001)
+            .session_id(0x0001)
+            .protocol_version(0x99) // Wrong Protocol Version (should be 0x01)
+            .payload(b"testdata")
+            .build();
 
         socket.send_to(&bad_request, server_addr).await?;
 
@@ -1478,7 +1422,7 @@ fn wrong_protocol_version_returns_error() {
 /// service by sending requests with incorrect service IDs to service-specific endpoints.
 #[test_log::test]
 fn service_id_mismatch_on_service_socket_rejected() {
-    use bytes::{BufMut, BytesMut};
+    use crate::wire_format::helpers::SomeIpPacketBuilder;
     use recentip::prelude::*;
     use recentip::wire::MessageType;
     use std::net::SocketAddr;
@@ -1563,17 +1507,11 @@ fn service_id_mismatch_on_service_socket_rejected() {
 
         // Create request with WRONG service_id (0x9999 instead of 0x1234)
         // This is sent to the socket belonging to service 0x1234
-        let mut bad_request = BytesMut::with_capacity(24);
-        bad_request.put_u16(0x9999); // WRONG Service ID (socket belongs to 0x1234)
-        bad_request.put_u16(0x0001); // Method ID
-        bad_request.put_u32(0x00000010); // Length = 16
-        bad_request.put_u16(0x0001); // Client ID
-        bad_request.put_u16(0x0001); // Session ID
-        bad_request.put_u8(0x01); // Protocol Version
-        bad_request.put_u8(0x01); // Interface Version
-        bad_request.put_u8(0x00); // Message Type = REQUEST
-        bad_request.put_u8(0x00); // Return Code
-        bad_request.put_slice(b"testdata"); // 8 bytes payload
+        let bad_request = SomeIpPacketBuilder::request(0x9999, 0x0001)
+            .client_id(0x0001)
+            .session_id(0x0001)
+            .payload(b"testdata")
+            .build();
 
         socket.send_to(&bad_request, server_addr).await?;
 
@@ -1620,7 +1558,7 @@ fn service_id_mismatch_on_service_socket_rejected() {
 /// should be silently ignored.
 #[test_log::test]
 fn fire_and_forget_service_id_mismatch_ignored() {
-    use bytes::{BufMut, BytesMut};
+    use crate::wire_format::helpers::SomeIpPacketBuilder;
     use recentip::prelude::*;
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -1700,17 +1638,11 @@ fn fire_and_forget_service_id_mismatch_ignored() {
         let socket = turmoil::net::UdpSocket::bind("0.0.0.0:0").await?;
 
         // Create fire-and-forget with WRONG service_id (0x9999 instead of 0x1234)
-        let mut bad_request = BytesMut::with_capacity(24);
-        bad_request.put_u16(0x9999); // WRONG Service ID (socket belongs to 0x1234)
-        bad_request.put_u16(0x0001); // Method ID
-        bad_request.put_u32(0x00000010); // Length = 16
-        bad_request.put_u16(0x0001); // Client ID
-        bad_request.put_u16(0x0001); // Session ID
-        bad_request.put_u8(0x01); // Protocol Version
-        bad_request.put_u8(0x01); // Interface Version
-        bad_request.put_u8(0x01); // Message Type = REQUEST_NO_RETURN (fire-and-forget)
-        bad_request.put_u8(0x00); // Return Code
-        bad_request.put_slice(b"testdata"); // 8 bytes payload
+        let bad_request = SomeIpPacketBuilder::fire_and_forget(0x9999, 0x0001)
+            .client_id(0x0001)
+            .session_id(0x0001)
+            .payload(b"testdata")
+            .build();
 
         socket.send_to(&bad_request, server_addr).await?;
 

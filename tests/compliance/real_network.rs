@@ -187,13 +187,12 @@ async fn udp_request_response_real_network() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Client discovers and calls service
-    let proxy = client_runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        client_runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"hello"))
@@ -260,6 +259,348 @@ async fn udp_service_discovery_real_network() {
 }
 
 // ============================================================================
+// UDP RPC Port Exclusivity
+// ============================================================================
+
+/// Two runtimes on one host share `sd_unicast` and `sd_port`, and each offers
+/// one auto-port UDP service. Both start the auto-port scan at `sd_port + 1`,
+/// so the second runtime must get `AddrInUse` there and move on to the next
+/// port. A client that discovers service A must then reach service A.
+///
+/// The SD sockets of all three runtimes share `127.0.0.1:SD_PORT`; only the
+/// RPC sockets must be exclusive. If the RPC bind also shared the port, the
+/// second runtime would take over `sd_port + 1` and answer requests for
+/// service A with `E_UNKNOWN_SERVICE`.
+#[tokio::test]
+async fn udp_auto_port_skips_port_held_by_other_runtime_real_network() {
+    // Below the Linux default ephemeral range (32768–60999); SD_PORT + 1 and
+    // SD_PORT + 2 are the auto-assigned RPC ports.
+    const SD_PORT: u16 = 19910;
+    const SVC_A: u16 = 0x1240;
+    const SVC_B: u16 = 0x1241;
+    const SVC_VERSION: (u8, u32) = (1, 0);
+
+    let start_runtime = || async {
+        recentip::configure()
+            .sd_multicast_group("239.255.255.250".parse().unwrap())
+            .sd_unicast("127.0.0.1".parse().unwrap())
+            .sd_port(SD_PORT)
+            .start()
+            .await
+    };
+
+    let runtime_a = start_runtime().await.expect("Runtime A");
+    let mut offering_a = runtime_a
+        .offer(SVC_A, InstanceId::Id(0x0001))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp()
+        .start()
+        .await
+        .expect("Offer service A");
+
+    let runtime_b = start_runtime().await.expect("Runtime B");
+    let _offering_b = runtime_b
+        .offer(SVC_B, InstanceId::Id(0x0001))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp()
+        .start()
+        .await
+        .expect("Offer service B");
+
+    let server_task = tokio::spawn(async move {
+        if let Some(ServiceEvent::Call {
+            responder, payload, ..
+        }) = offering_a.next().await
+        {
+            let mut response = b"A:".to_vec();
+            response.extend_from_slice(&payload);
+            responder.reply(&response).expect("Reply");
+        }
+    });
+
+    let client_runtime = start_runtime().await.expect("Client runtime");
+    let proxy = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_runtime.find(SVC_A).instance(InstanceId::Id(0x0001)),
+    )
+    .await
+    .expect("Discovery timeout")
+    .expect("Service A available");
+
+    let method_id = MethodId::new(0x0001).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"ping"))
+        .await
+        .expect("Call timeout")
+        .expect("Call to service A must be answered by service A");
+
+    assert_eq!(
+        response.return_code,
+        recentip::ReturnCode::Ok,
+        "service A's port must not be taken over by runtime B"
+    );
+    assert_eq!(response.payload.as_ref(), b"A:ping");
+    server_task.await.expect("Server task");
+
+    client_runtime.shutdown().await;
+    runtime_b.shutdown().await;
+    runtime_a.shutdown().await;
+}
+
+/// Real-socket counterpart of the turmoil test
+/// `server_fixed_port_same_service_id_different_instance_fails`.
+///
+/// The SOME/IP RPC header has no `instance_id`, so two instances of one
+/// service_id cannot share a UDP port. The second `offer()` on the same fixed
+/// port must fail with `AddrInUse` instead of binding the port a second time.
+#[tokio::test]
+async fn udp_fixed_port_same_service_id_different_instance_fails_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    const SD_PORT: u16 = 19913;
+    const SERVER_UDP_PORT: u16 = 19915;
+    const SVC_ID: u16 = 0x1242;
+    const SVC_VERSION: (u8, u32) = (1, 0);
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .sd_port(SD_PORT)
+        .start()
+        .await
+        .expect("Server runtime");
+
+    let _offering1 = runtime
+        .offer(SVC_ID, InstanceId::Id(0x0001))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp_port(SERVER_UDP_PORT)
+        .start()
+        .await
+        .expect("First offer must succeed");
+
+    let result = runtime
+        .offer(SVC_ID, InstanceId::Id(0x0002))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp_port(SERVER_UDP_PORT)
+        .start()
+        .await;
+
+    assert!(
+        matches!(&result, Err(recentip::Error::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse),
+        "second offer of the same service_id on the same port must fail with AddrInUse; got: {:?}",
+        result.as_ref().err()
+    );
+
+    runtime.shutdown().await;
+}
+
+/// Receive one SOME/IP RESPONSE on `socket` and return its session ID,
+/// return code and payload.
+async fn recv_udp_response(socket: &tokio::net::UdpSocket) -> (u16, u8, Vec<u8>) {
+    let mut buf = [0u8; 1500];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .expect("Response timeout")
+        .expect("recv_from");
+    let data = buf.get(..len).expect("received length within buffer");
+    let header = data.get(..16).expect("SOME/IP header");
+    assert_eq!(
+        header.get(14),
+        Some(&0x80),
+        "expected a RESPONSE: {data:02x?}"
+    );
+    let session_id = u16::from_be_bytes([header[10], header[11]]);
+    (
+        session_id,
+        header[15],
+        data.get(16..).unwrap_or_default().to_vec(),
+    )
+}
+
+/// Service on another fixed UDP port, offered between the drop and the
+/// re-offer in [`reoffer_fixed_port_while_response_pending`].
+struct OtherService {
+    service_id: u16,
+    udp_port: u16,
+}
+
+/// Offer `service_id` on the fixed `udp_port`, receive a request, drop the
+/// offering while the request is unanswered, optionally offer `other`, then
+/// re-offer on `udp_port`.
+///
+/// The pending response keeps the old RPC socket open (its context holds the
+/// socket's sender), so binding the port again would fail with `AddrInUse`
+/// for as long as the response is outstanding. The new offering must take
+/// over the still-open socket: the pending response is still delivered, and
+/// new requests reach the new offering.
+async fn reoffer_fixed_port_while_response_pending(
+    sd_port: u16,
+    udp_port: u16,
+    service_id: u16,
+    other: Option<OtherService>,
+) {
+    const METHOD_ID: u16 = 0x0001;
+    let server_addr: SocketAddr = format!("127.0.0.1:{udp_port}").parse().unwrap();
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .sd_port(sd_port)
+        .start()
+        .await
+        .expect("Server runtime");
+    let offer = || {
+        runtime
+            .offer(service_id, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp_port(udp_port)
+            .start()
+    };
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let mut offering = offer().await.expect("First offer");
+    let request = crate::helpers::SomeIpPacketBuilder::request(service_id, METHOD_ID).session_id(1);
+    client.send_to(&request.build(), server_addr).await.unwrap();
+    let Some(ServiceEvent::Call {
+        responder: pending, ..
+    }) = tokio::time::timeout(Duration::from_secs(5), offering.next())
+        .await
+        .expect("Call timeout")
+    else {
+        panic!("expected a Call on the first offering");
+    };
+
+    drop(offering);
+    // Not a race: the old socket stays bound until `pending` is answered.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _other_offering = match other {
+        Some(other) => Some(
+            runtime
+                .offer(other.service_id, InstanceId::Id(0x0001))
+                .version(1, 0)
+                .udp_port(other.udp_port)
+                .start()
+                .await
+                .expect("Offer of the other service"),
+        ),
+        None => None,
+    };
+    let mut offering = offer()
+        .await
+        .expect("re-offer on the same fixed port must succeed while a response is pending");
+
+    pending.reply(b"old").expect("Reply");
+    assert_eq!(recv_udp_response(&client).await, (1, 0x00, b"old".to_vec()));
+
+    let request = crate::helpers::SomeIpPacketBuilder::request(service_id, METHOD_ID).session_id(2);
+    client.send_to(&request.build(), server_addr).await.unwrap();
+    let Some(ServiceEvent::Call { responder, .. }) =
+        tokio::time::timeout(Duration::from_secs(5), offering.next())
+            .await
+            .expect("Call timeout")
+    else {
+        panic!("expected a Call on the re-offered service");
+    };
+    responder.reply(b"new").expect("Reply");
+    assert_eq!(recv_udp_response(&client).await, (2, 0x00, b"new".to_vec()));
+
+    runtime.shutdown().await;
+}
+
+/// Re-offering a service on its fixed `udp_port` while the stopped offering
+/// still owes a response.
+#[tokio::test]
+async fn udp_reoffer_fixed_port_while_response_pending_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    reoffer_fixed_port_while_response_pending(19916, 19918, 0x1243, None).await;
+}
+
+/// As above, but a different service is offered on another fixed port between
+/// the drop and the re-offer.
+///
+/// Offering that service binds a new RPC socket. The runtime must still track
+/// the stopped offering's socket, and the service on the other port must not
+/// count as a user of the re-offered port. Otherwise the re-offer binds the
+/// port again and fails with `AddrInUse`.
+#[tokio::test]
+async fn udp_reoffer_fixed_port_while_response_pending_other_service_offered_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    let other = OtherService {
+        service_id: 0x1247,
+        udp_port: 19928,
+    };
+    reoffer_fixed_port_while_response_pending(19925, 19927, 0x1246, Some(other)).await;
+}
+
+/// Dropping an offering and re-offering it at once on the same fixed
+/// `udp_port` must succeed every time: the runtime waits for the old socket
+/// task to release the port instead of racing it.
+#[tokio::test]
+async fn udp_reoffer_fixed_port_right_after_drop_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    const SD_PORT: u16 = 19919;
+    const SERVER_UDP_PORT: u16 = 19921;
+    const SVC_ID: u16 = 0x1244;
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .sd_port(SD_PORT)
+        .start()
+        .await
+        .expect("Server runtime");
+
+    for cycle in 0..50 {
+        let offering = runtime
+            .offer(SVC_ID, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp_port(SERVER_UDP_PORT)
+            .start()
+            .await
+            .unwrap_or_else(|e| panic!("offer in cycle {cycle} must succeed: {e:?}"));
+        drop(offering);
+    }
+
+    runtime.shutdown().await;
+}
+
+/// Once `shutdown().await` has returned, the fixed UDP RPC port is free: any
+/// socket can bind it at once, without `SO_REUSEADDR`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_fixed_port_free_after_runtime_shutdown_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    const SD_PORT: u16 = 19922;
+    const SERVER_UDP_PORT: u16 = 19924;
+    const SVC_ID: u16 = 0x1245;
+
+    for cycle in 0..20 {
+        let runtime = recentip::configure()
+            .sd_multicast_group("239.255.255.250".parse().unwrap())
+            .sd_unicast("127.0.0.1".parse().unwrap())
+            .sd_port(SD_PORT)
+            .start()
+            .await
+            .expect("Server runtime");
+        let _offering = runtime
+            .offer(SVC_ID, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp_port(SERVER_UDP_PORT)
+            .start()
+            .await
+            .expect("Offer service");
+        runtime.shutdown().await;
+
+        // Synchronous bind right after shutdown() returned. The 2 workers can still run a
+        // socket task in parallel, so this end-to-end check only catches a shutdown that
+        // does not wait for its socket tasks when the bind wins that race; the unit test
+        // `close_udp_rpc_sockets_releases_offered_port_before_returning` checks it reliably.
+        let port_free = std::net::UdpSocket::bind(("127.0.0.1", SERVER_UDP_PORT));
+        assert!(
+            port_free.is_ok(),
+            "port {SERVER_UDP_PORT} must be free after shutdown (cycle {cycle}): {port_free:?}"
+        );
+    }
+}
+
+// ============================================================================
 // TCP Tests
 // ============================================================================
 
@@ -311,13 +652,12 @@ async fn tcp_request_response_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"world"))
@@ -385,13 +725,12 @@ async fn tcp_magic_cookies_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"cookie"))
@@ -455,13 +794,12 @@ async fn tcp_multiple_requests_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
 
@@ -569,13 +907,12 @@ async fn udp_events_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let eventgroup_id = EventgroupId::new(0x0001).unwrap();
     let mut subscription =
@@ -651,13 +988,12 @@ async fn udp_two_runtimes_same_sd_port() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let proxy = client_runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0003));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        client_runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0003)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response =
@@ -844,14 +1180,9 @@ async fn tcp_fixed_client_port_real_network() {
 
     let policy = TransportPolicy::new(vec![TransportPreference::tcp().with_port(CLIENT_TCP_PORT)]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1263,14 +1594,9 @@ async fn tcp_one_service_two_subs_same_client_port_second_fails_real_network() {
 
     let policy = TransportPolicy::new(vec![TransportPreference::tcp().with_port(CLIENT_TCP_PORT)]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     // First subscription: must succeed and bind CLIENT_TCP_PORT.
     let _sub1 = tokio::time::timeout(
@@ -1387,14 +1713,9 @@ async fn tcp_one_service_two_subs_two_port_policy_fallback_real_network() {
         TransportPreference::tcp().with_port(PORT_B),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1523,14 +1844,9 @@ async fn tcp_udp_mixed_policy_cross_transport_fallback_real_network() {
         TransportPreference::udp().with_port(PORT_B),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1669,14 +1985,9 @@ async fn udp_tcp_mixed_policy_cross_transport_fallback_real_network() {
         TransportPreference::tcp().with_port(PORT_B),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1819,14 +2130,9 @@ async fn three_port_policy_udp_tcp_udp_interleaved_fallback_real_network() {
         TransportPreference::udp().with_port(PORT_C),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1968,14 +2274,9 @@ async fn three_port_policy_tcp_udp_tcp_interleaved_fallback_real_network() {
         TransportPreference::tcp().with_port(PORT_C),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),

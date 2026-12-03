@@ -25,8 +25,13 @@ fn expect_v4(addr: SocketAddr, context: &str) -> SocketAddrV4 {
 }
 
 impl UdpSocket for tokio::net::UdpSocket {
-    #[allow(clippy::unused_async_trait_impl)] // trait requires Future; this impl is sync
     async fn bind(addr: SocketAddrV4) -> io::Result<Self> {
+        // No reuse options: a second bind of an address in use fails with AddrInUse.
+        Self::bind(addr).await
+    }
+
+    #[allow(clippy::unused_async_trait_impl)] // trait requires Future; this impl is sync
+    async fn bind_shared(addr: SocketAddrV4) -> io::Result<Self> {
         // Use socket2 to set SO_REUSEPORT before binding.
         // This allows multiple processes/runtimes to share the same port,
         // which is required for SOME/IP SD multicast to work properly.
@@ -145,7 +150,27 @@ impl TcpStream for tokio::net::TcpStream {
         let keepalive = keepalive.with_retries(config.retries);
         SockRef::from(self).set_tcp_keepalive(&keepalive)
     }
+
+    /// Sets `TCP_NOTSENT_LOWAT` to [`UNSENT_DATA_LIMIT`] where available
+    /// (Linux, Android): the socket then becomes writable again as soon as
+    /// less than half of that is still unsent, so every 64 KiB the peer
+    /// consumes show up as progress. Elsewhere the kernel default stays.
+    fn limit_unsent_data(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            socket2::SockRef::from(self).set_tcp_notsent_lowat(UNSENT_DATA_LIMIT)
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            Ok(())
+        }
+    }
 }
+
+/// Unsent bytes a TCP socket may hold before it stops accepting writes
+/// (`TCP_NOTSENT_LOWAT`): 128 KiB. Data in flight is not limited by this.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const UNSENT_DATA_LIMIT: u32 = 128 << 10;
 
 impl TcpListener for tokio::net::TcpListener {
     type Stream = tokio::net::TcpStream;

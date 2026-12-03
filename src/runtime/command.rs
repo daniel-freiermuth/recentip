@@ -23,7 +23,10 @@
 //! | Discovery | `Find`, `StopFind` | Client service discovery |
 //! | Offering | `Offer`, `Bind`, `StartAnnouncing`, `StopAnnouncing` | Server lifecycle |
 //! | RPC | `Call`, `FireAndForget` | Client method invocation |
-//! | Pub/Sub | `Subscribe`, `Unsubscribe`, `Notify` | Event subscription |
+//! | Pub/Sub | `Subscribe`, `Notify` | Event subscription |
+//!
+//! Unsubscribes are not commands: a dropped `Subscription` sends one
+//! [`UnsubscribeEventgroup`] per eventgroup through a separate unbounded channel.
 //!
 //! ## Response Pattern
 //!
@@ -139,14 +142,6 @@ pub enum Command {
         /// For TCP: ignored (port selection happens during connection).
         local_port: crate::config::PortSpec,
     },
-    /// Unsubscribe from an eventgroup
-    Unsubscribe {
-        service_id: ServiceId,
-        instance_id: InstanceId,
-        major_version: u8,
-        eventgroup_id: u16,
-        subscription_id: u64,
-    },
     /// Register an event ID for a service (validates uniqueness)
     RegisterEvent {
         service_id: ServiceId,
@@ -169,6 +164,23 @@ pub enum Command {
     Shutdown,
     /// Monitor all Service Discovery events
     MonitorSd { events: mpsc::Sender<SdEvent> },
+}
+
+/// Unsubscribe one eventgroup of a dropped `Subscription`.
+///
+/// Sent through an unbounded channel instead of the bounded [`Command`] channel:
+/// `Subscription::drop` is synchronous and cannot wait for capacity, so a full
+/// command channel would lose the unsubscribe and the eventgroup would keep being
+/// renewed on every offer. The queue stays bounded by the subscriptions the
+/// runtime has accepted. The event loop applies all queued unsubscribes before
+/// each [`Command`], keeping them ordered before commands sent after the drop.
+#[derive(Clone, Copy)]
+pub struct UnsubscribeEventgroup {
+    pub service_id: ServiceId,
+    pub instance_id: InstanceId,
+    pub major_version: u8,
+    pub eventgroup_id: u16,
+    pub subscription_id: u64,
 }
 
 /// Service Discovery event notification

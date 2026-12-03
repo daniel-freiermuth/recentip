@@ -26,7 +26,7 @@ use crate::runtime::ServiceAvailability;
 use crate::runtime::client::{handle_incoming_notification, handle_incoming_response};
 use crate::runtime::server::{handle_incoming_fire_forget, handle_incoming_request};
 use crate::runtime::{
-    Command, client,
+    Command, UnsubscribeEventgroup, client,
     client_concurrent::handle_subscribe_tcp,
     sd::{
         Action, build_find_message, build_offer_message, handle_find_request, handle_offer,
@@ -83,6 +83,7 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
     sd_unicast_socket: Option<U>,
     config: RuntimeConfig,
     mut cmd_rx: mpsc::Receiver<Command>,
+    mut unsubscribe_rx: mpsc::UnboundedReceiver<UnsubscribeEventgroup>,
     mut method_rx: mpsc::Receiver<RpcMessage>,
     rpc_tx: mpsc::Sender<RpcMessage>,
     mut tcp_rpc_rx: mpsc::Receiver<ServerTcpMessage>,
@@ -304,8 +305,16 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
                 }
             }
 
+            // Handle unsubscribes of dropped Subscriptions
+            Some(unsubscribe) = unsubscribe_rx.recv() => {
+                handle_unsubscribe_eventgroup(unsubscribe, &mut state);
+            }
+
             // Handle commands from handles
             cmd = cmd_rx.recv() => {
+                // Unsubscribes queued before this command must take effect first,
+                // e.g. a drop followed by a re-subscribe on the same fixed port.
+                drain_unsubscribes(&mut unsubscribe_rx, &mut state);
                 match cmd {
                     Some(Command::Shutdown) | None => {
                         tracing::info!("SomeIp shutting down, draining {} pending responses", pending_responses.len());
@@ -490,6 +499,10 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
             }
         }
     }
+
+    // Release the UDP RPC ports before `shutdown()` returns, so a fixed port can be bound
+    // again right away.
+    server::close_udp_rpc_sockets(&mut state).await;
 }
 
 fn parse_method_message(data: &Bytes, from: SocketAddrV4) -> Option<(Header, Bytes)> {
@@ -530,6 +543,20 @@ fn parse_method_message(data: &Bytes, from: SocketAddrV4) -> Option<(Header, Byt
     Some((header, payload))
 }
 
+/// Socket an outgoing SD message is sent from.
+///
+/// Unicast SD goes out on the unicast socket (dual-socket mode) so its source IP matches
+/// `sd_unicast`: the multicast socket is bound to the multicast address, and its source IP for
+/// unicast sends is routing-determined (e.g. 127.0.0.1), not the configured `sd_unicast` IP.
+/// Multicast SD and single-socket mode use the multicast socket.
+fn sd_send_socket<'a, S>(message: &SdMessage, multicast: &'a S, unicast: Option<&'a S>) -> &'a S {
+    if message.flags & SdMessage::FLAG_UNICAST != 0 {
+        unicast.unwrap_or(multicast)
+    } else {
+        multicast
+    }
+}
+
 /// Execute an action
 async fn execute_action<U: UdpSocket, T: TcpStream>(
     sd_multicast_socket: &U,
@@ -545,15 +572,12 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
     tcp_pool: &Arc<TcpConnectionPool<T>>,
 ) {
     match action {
-        Action::SendSd { message, target } => {
-            // Determine if this is multicast or unicast based on the FLAG_UNICAST bit in the message
-            // Per feat_req_someipsd_41, use separate session counters
-            let is_unicast = (message.flags & SdMessage::FLAG_UNICAST) != 0;
-            let session_id = if is_unicast {
-                state.next_unicast_session_id()
-            } else {
-                state.next_multicast_session_id()
-            };
+        Action::SendSd {
+            mut message,
+            target,
+        } => {
+            // Session counter and Reboot flag per channel (feat_req_someipsd_41, _765)
+            let session_id = state.next_sd_session_id(&mut message);
             let entry_types: Vec<String> = message
                 .entries
                 .iter()
@@ -568,20 +592,17 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
                 "[{:?}] Sending SD to {} ({}): session_id={}, {} entries: {:?}",
                 tokio::time::Instant::now(),
                 target,
-                if is_unicast { "unicast" } else { "multicast" },
+                if message.flags & SdMessage::FLAG_UNICAST != 0 {
+                    "unicast"
+                } else {
+                    "multicast"
+                },
                 session_id,
                 message.entries.len(),
                 entry_types
             );
             let data = message.serialize(session_id);
-            // Unicast sends must use the unicast socket so the source IP matches sd_unicast.
-            // The mc_socket is bound to the multicast address; its source IP for unicast
-            // sends is routing-determined (127.0.0.1), not the configured sd_unicast IP.
-            let socket = if is_unicast {
-                sd_unicast_socket.unwrap_or(sd_multicast_socket)
-            } else {
-                sd_multicast_socket
-            };
+            let socket = sd_send_socket(&message, sd_multicast_socket, sd_unicast_socket);
             if let Err(e) = socket.send_to(&data, target).await {
                 tracing::error!("Failed to send SD message: {}", e);
             }
@@ -591,16 +612,19 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             endpoints,
             sd_endpoint,
         } => {
-            // Find all matching find requests and notify them
-            for (req_key, request) in &state.find_requests {
-                if req_key.matches(found_key) {
-                    let _ = request.notify.try_send(ServiceAvailability::Available {
-                        key: found_key,
-                        offered_endpoints: endpoints.clone(),
-                        sd_endpoint,
-                    });
+            // Notify all matching find requests and stop them: no further FindService
+            // is sent once the corresponding OfferService arrived (feat_req_someipsd_867)
+            state.find_requests.retain(|req_key, request| {
+                if !req_key.matches(found_key) {
+                    return true;
                 }
-            }
+                let _ = request.notify.try_send(ServiceAvailability::Available {
+                    key: found_key,
+                    offered_endpoints: endpoints.clone(),
+                    sd_endpoint,
+                });
+                false
+            });
         }
         Action::SendClientMessage {
             data,
@@ -617,8 +641,9 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             if transport == Transport::Tcp {
                 // Send via TCP connection pool (establishes connection if needed)
                 tracing::debug!("Sending via TCP pool to {}", target);
-                if let Err(e) = tcp_pool.send(target, data).await {
+                if let Err(e) = tcp_pool.send(target, data.clone()).await {
                     tracing::error!("Failed to send client SOME/IP message via TCP: {}", e);
+                    client::fail_unsent_call(&data, e.into(), &mut state.pending_calls);
                 }
             } else {
                 // Client messages use dedicated client RPC socket (NOT SD socket)
@@ -1238,6 +1263,35 @@ fn rebase_option_indices(
         .collect()
 }
 
+/// Apply the unsubscribe of one eventgroup of a dropped `Subscription`
+fn handle_unsubscribe_eventgroup(unsubscribe: UnsubscribeEventgroup, state: &mut RuntimeState) {
+    let UnsubscribeEventgroup {
+        service_id,
+        instance_id,
+        major_version,
+        eventgroup_id,
+        subscription_id,
+    } = unsubscribe;
+    client::handle_unsubscribe(
+        service_id,
+        instance_id,
+        major_version,
+        eventgroup_id,
+        subscription_id,
+        state,
+    );
+}
+
+/// Apply every queued unsubscribe of dropped `Subscription`s
+fn drain_unsubscribes(
+    unsubscribe_rx: &mut mpsc::UnboundedReceiver<UnsubscribeEventgroup>,
+    state: &mut RuntimeState,
+) {
+    while let Ok(unsubscribe) = unsubscribe_rx.try_recv() {
+        handle_unsubscribe_eventgroup(unsubscribe, state);
+    }
+}
+
 /// Handle a command from a handle
 fn handle_command(cmd: Command, state: &mut RuntimeState) -> Option<Vec<Action>> {
     let mut actions = Vec::new();
@@ -1319,23 +1373,6 @@ fn handle_command(cmd: Command, state: &mut RuntimeState) -> Option<Vec<Action>>
 
         // Subscribe is handled separately in runtime_task for async TCP connection
         Command::Subscribe { .. } => {}
-
-        Command::Unsubscribe {
-            service_id,
-            instance_id,
-            major_version,
-            eventgroup_id,
-            subscription_id,
-        } => {
-            client::handle_unsubscribe(
-                service_id,
-                instance_id,
-                major_version,
-                eventgroup_id,
-                subscription_id,
-                state,
-            );
-        }
 
         Command::RegisterEvent {
             service_id,
@@ -1612,11 +1649,37 @@ async fn send_stop_offers<U: UdpSocket>(
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::runtime::state::OfferedService;
+    use crate::runtime::state::{OfferedService, RpcTransportSender};
     use crate::wire::{L4Protocol, SdOption};
 
     const TARGET_A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 10), 30490);
     const TARGET_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 20), 30490);
+
+    /// Unicast SD must leave from the unicast socket in dual-socket mode so its source IP is
+    /// `sd_unicast`; multicast SD (with or without Reboot) always uses the multicast socket.
+    #[test]
+    fn sd_send_socket_follows_unicast_flag() {
+        let unicast_msg = SdMessage::new(SdMessage::FLAG_UNICAST | SdMessage::FLAG_REBOOT);
+        let multicast_msgs = [SdMessage::new(SdMessage::FLAG_REBOOT), SdMessage::new(0)];
+
+        assert_eq!(
+            *sd_send_socket(&unicast_msg, &"multicast", Some(&"unicast")),
+            "unicast"
+        );
+        assert_eq!(
+            *sd_send_socket(&unicast_msg, &"multicast", None),
+            "multicast",
+            "single-socket mode sends unicast SD on the only socket"
+        );
+        for message in &multicast_msgs {
+            assert_eq!(
+                *sd_send_socket(message, &"multicast", Some(&"unicast")),
+                "multicast",
+                "flags {:#04X}",
+                message.flags
+            );
+        }
+    }
 
     fn endpoint(last_octet: u8, port: u16) -> SdOption {
         SdOption::Ipv4Endpoint {
@@ -2060,5 +2123,58 @@ mod tests {
                 "service {service_id} must advertise its own endpoints"
             );
         }
+    }
+
+    /// Once `close_udp_rpc_sockets` has returned, the port of an offered service's UDP RPC
+    /// socket is free, so `shutdown().await` can return with the port released.
+    #[allow(clippy::expect_used)]
+    #[tokio::test]
+    async fn close_udp_rpc_sockets_releases_offered_port_before_returning() {
+        let (client_rpc_tx, _) = mpsc::channel(1);
+        let mut state = RuntimeState::new(
+            "127.0.0.1:30490".parse().expect("valid addr"),
+            "127.0.0.1:49152".parse().expect("valid addr"),
+            client_rpc_tx,
+            test_config(),
+        );
+        let socket =
+            <tokio::net::UdpSocket as UdpSocket>::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind RPC socket");
+        let (rpc_tx, _rpc_rx) = mpsc::channel(1);
+        let (endpoint, send_tx) = server::spawn_rpc_socket_task(&mut state, socket, rpc_tx)
+            .expect("spawn RPC socket task");
+        let (requests_tx, _requests_rx) = mpsc::channel(1);
+        state.offered.insert(
+            ServiceKey {
+                service_id: 0x1234,
+                instance_id: 1,
+                major_version: 1,
+            },
+            OfferedService {
+                major_version: 1,
+                minor_version: 0,
+                requests_tx,
+                last_offer: tokio::time::Instant::now(),
+                udp_endpoint: Some(endpoint),
+                udp_transport: Some(RpcTransportSender::Udp(send_tx)),
+                tcp_endpoint: None,
+                tcp_transport: None,
+                tcp_close_peer_tx: None,
+                method_config: crate::config::MethodConfig::default(),
+                is_announcing: true,
+            },
+        );
+
+        server::close_udp_rpc_sockets(&mut state).await;
+
+        // Synchronous bind on a current-thread runtime: the socket task cannot run between
+        // the return of `close_udp_rpc_sockets` and this bind.
+        let rebind = std::net::UdpSocket::bind(endpoint);
+        assert!(
+            rebind.is_ok(),
+            "port {} must be free once close_udp_rpc_sockets returned: {rebind:?}",
+            endpoint.port()
+        );
     }
 }

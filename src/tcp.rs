@@ -48,10 +48,12 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::config::{PortSpec, TcpKeepaliveConfig};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::net::{TcpListener, TcpStream};
 use crate::wire::{
@@ -131,8 +133,8 @@ struct TcpConnectionState {
     task_handle: tokio::task::AbortHandle,
     /// Unique ID for this connection (for cleanup verification)
     connection_id: u64,
-    /// Channel to send data on this connection
-    sender: mpsc::Sender<Bytes>,
+    /// Channel to send data on this connection; a stalled server cannot block it
+    sender: ConnectionSender,
 }
 
 impl<T: TcpStream> TcpConnectionPool<T> {
@@ -188,9 +190,11 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             // SAFETY: we checked `is_some()` above; no await between check and use,
             // but the cell itself is a OnceCell — `get()` is infallible once initialized.
             if let Some(state) = cell.get() {
-                return state.sender.send(data).await.map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "Connection task closed")
-                });
+                return state
+                    .sender
+                    .send(data, target)
+                    .await
+                    .map_err(io::Error::from);
             }
         }
 
@@ -209,11 +213,9 @@ impl<T: TcpStream> TcpConnectionPool<T> {
         // Send the data
         state
             .sender
-            .send(data)
+            .send(data, target)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Connection task closed"))?;
-
-        Ok(())
+            .map_err(io::Error::from)
     }
 
     /// Ensure a connection exists to a peer and return our local address on that
@@ -309,13 +311,22 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             );
         }
 
+        // Fine-grained write progress for stall detection (ConnectionSender)
+        if let Err(e) = stream.limit_unsent_data() {
+            tracing::warn!(
+                "Failed to limit unsent data on client connection to {}: {}",
+                target,
+                e
+            );
+        }
+
         // Allocate unique connection ID for cleanup verification
         let connection_id = self
             .next_connection_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        // Create channel for sending data to this connection
-        let (send_tx, send_rx) = mpsc::channel::<Bytes>(32);
+        // Create the queue for sending data to this connection
+        let (sender, outgoing) = connection_queue(CONNECTION_QUEUE_SLOTS);
 
         // Spawn connection handler task
         let msg_tx = self.msg_tx.clone();
@@ -327,7 +338,7 @@ impl<T: TcpStream> TcpConnectionPool<T> {
                 stream,
                 target,
                 msg_tx,
-                send_rx,
+                outgoing,
                 cleanup_tx,
                 connection_id,
                 magic_cookies,
@@ -340,7 +351,7 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             local_addr,
             task_handle: task.abort_handle(),
             connection_id,
-            sender: send_tx,
+            sender,
         })
     }
 
@@ -509,7 +520,7 @@ async fn handle_client_tcp_connection<T: TcpStream>(
     mut stream: T,
     peer_addr: SocketAddrV4,
     msg_tx: mpsc::Sender<ClientTcpMessage>,
-    mut send_rx: mpsc::Receiver<Bytes>,
+    mut outgoing: ConnectionReceiver,
     cleanup_tx: mpsc::Sender<TcpCleanupRequest>,
     connection_id: u64,
     magic_cookies: bool,
@@ -566,7 +577,7 @@ async fn handle_client_tcp_connection<T: TcpStream>(
             }
 
             // Write to the stream
-            data = send_rx.recv() => {
+            data = outgoing.recv() => {
                 let Some(data) = data else {
                     // Channel closed - runtime is shutting down
                     tracing::debug!("Send channel closed, closing TCP connection to {}", peer_addr);
@@ -575,12 +586,12 @@ async fn handle_client_tcp_connection<T: TcpStream>(
                 // Prepend Magic Cookie if enabled (feat_req_someip_591)
                 if magic_cookies {
                     let cookie = magic_cookie_client();
-                    if let Err(e) = stream.write_all(&cookie).await {
+                    if let Err(e) = outgoing.write(&mut stream, &cookie).await {
                         tracing::error!("TCP write error (magic cookie) to {}: {}", peer_addr, e);
                         break;
                     }
                 }
-                if let Err(e) = stream.write_all(&data).await {
+                if let Err(e) = outgoing.write(&mut stream, &data).await {
                     tracing::error!("TCP write error to {}: {}", peer_addr, e);
                     break;
                 }
@@ -604,6 +615,287 @@ pub struct TcpSendMessage {
     pub to: SocketAddrV4,
 }
 
+/// How long a full send queue may hold up the sender while the connection's
+/// writer gets no byte into the socket before the peer counts as stalled.
+///
+/// On a server, one task routes messages to every connection on a port and the
+/// runtime's event loop waits for that task's send queue; on a client, the
+/// event loop sends to the connection pool directly. A peer that stops reading
+/// its socket (e.g. an ECU that lost power without sending FIN) would otherwise
+/// block the event loop until the kernel gives up on the connection, which
+/// takes about 15 minutes. See [`ConnectionSender`] for what happens instead.
+const STALLED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Droppable messages a connection's writer queue holds before senders wait.
+const CONNECTION_QUEUE_SLOTS: usize = 32;
+
+/// Bytes of queued replies (which are never dropped) at which a server
+/// connection stops taking requests from its peer until its writer caught up:
+/// 1 MiB.
+///
+/// A peer that pipelines requests without reading the replies could otherwise
+/// make the server queue replies without limit. Replies to requests that were
+/// already taken still arrive past this limit; those are bounded by the
+/// runtime's request channels.
+const REPLY_BACKLOG_LIMIT: u64 = 1 << 20;
+
+/// A message queued for a connection's writer task.
+struct Outgoing {
+    data: Bytes,
+    /// Whether the message holds one of the queue's
+    /// [`CONNECTION_QUEUE_SLOTS`] for droppable messages, released when the
+    /// writer takes it. A reply holds none; it is counted in
+    /// [`ConnectionProgress::reply_backlog`] instead.
+    holds_slot: bool,
+}
+
+/// State a connection's writer task shares with its [`ConnectionSender`].
+struct ConnectionProgress {
+    /// Free places for droppable messages in the queue.
+    slots: Semaphore,
+    /// Bytes the writer task has handed to the socket so far.
+    written: AtomicU64,
+    /// Bytes of replies queued but not yet taken by the writer task.
+    reply_backlog: AtomicU64,
+}
+
+fn byte_len(data: &[u8]) -> u64 {
+    u64::try_from(data.len()).unwrap_or(u64::MAX)
+}
+
+/// Create a connection's writer queue: one FIFO, so the peer gets messages in
+/// the order they were sent, with `slots` places for droppable messages.
+fn connection_queue(slots: usize) -> (ConnectionSender, ConnectionReceiver) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let progress = Arc::new(ConnectionProgress {
+        slots: Semaphore::new(slots),
+        written: AtomicU64::new(0),
+        reply_backlog: AtomicU64::new(0),
+    });
+    let sender = ConnectionSender {
+        sender,
+        progress: Arc::clone(&progress),
+        stalled_at: AtomicU64::new(0),
+        dropped: AtomicU64::new(0),
+    };
+    (sender, ConnectionReceiver { receiver, progress })
+}
+
+/// Sending side of a connection's writer queue that a stalled peer cannot block.
+///
+/// Droppable messages ([`Self::send`]) need one of the queue's slots. With all
+/// slots taken, the sender waits for as long as the writer task keeps getting
+/// bytes into the socket, however slowly the peer reads (large messages, slow
+/// links). Only once [`STALLED_CONNECTION_TIMEOUT`] passes without a single
+/// byte written has the peer stopped reading: its droppable messages are then
+/// dropped, and reported as [`SendFailure::Dropped`], without waiting until
+/// the writer makes progress again, which resumes normal delivery.
+///
+/// The kernel lets a blocked writer continue only once enough of its send
+/// buffer has drained, so every connection calls
+/// [`TcpStream::limit_unsent_data`]: on Linux, a peer that consumes more than
+/// 64 KiB per second keeps making progress; one reading slower than that with
+/// a full queue counts as stalled. Without that option (e.g. QNX), the step is
+/// the kernel's own send-buffer wakeup threshold.
+///
+/// Droppable are server notifications and client requests (a dropped request
+/// fails its call). Server replies go through [`Self::send_reliable`]: never
+/// dropped, never waited for, in order with everything else, and bounded by
+/// [`REPLY_BACKLOG_LIMIT`].
+///
+/// The connection is kept open rather than closed: a peer that only paused
+/// (e.g. a blocked client runtime) gets its messages again when it resumes,
+/// whereas a closed connection leaves its TCP subscriptions without events
+/// for good, as neither side re-establishes them.
+struct ConnectionSender {
+    sender: mpsc::UnboundedSender<Outgoing>,
+    progress: Arc<ConnectionProgress>,
+    /// `progress.written` when the peer was found stalled.
+    stalled_at: AtomicU64,
+    /// Messages dropped since the peer was found stalled (0 = not stalled).
+    dropped: AtomicU64,
+}
+
+/// Why [`ConnectionSender`] did not queue a message.
+enum SendFailure {
+    /// The connection's writer task has ended.
+    Closed,
+    /// The peer is stalled; the message was dropped.
+    Dropped,
+}
+
+impl From<SendFailure> for io::Error {
+    fn from(failure: SendFailure) -> Self {
+        match failure {
+            SendFailure::Closed => Self::new(io::ErrorKind::BrokenPipe, "Connection task closed"),
+            SendFailure::Dropped => Self::new(
+                io::ErrorKind::WouldBlock,
+                "TCP peer stopped reading, message dropped",
+            ),
+        }
+    }
+}
+
+impl ConnectionSender {
+    /// Queue droppable `data` for the connection to `peer`, or drop it if
+    /// `peer` is stalled.
+    async fn send(&self, data: Bytes, peer: SocketAddrV4) -> Result<(), SendFailure> {
+        if let Ok(slot) = self.progress.slots.try_acquire() {
+            slot.forget();
+            self.end_stall(peer);
+        } else {
+            self.wait_for_slot(peer).await?;
+        }
+        self.push(data, true)
+    }
+
+    /// Queue `data`, which must not be lost, without waiting.
+    fn send_reliable(&self, data: Bytes) -> Result<(), SendFailure> {
+        let len = byte_len(&data);
+        self.progress
+            .reply_backlog
+            .fetch_add(len, Ordering::Relaxed);
+        self.push(data, false).inspect_err(|_| {
+            self.progress
+                .reply_backlog
+                .fetch_sub(len, Ordering::Relaxed);
+        })
+    }
+
+    fn push(&self, data: Bytes, holds_slot: bool) -> Result<(), SendFailure> {
+        self.sender
+            .send(Outgoing { data, holds_slot })
+            .map_err(|_| SendFailure::Closed)
+    }
+
+    /// Take a slot for a droppable message once the writer frees one, unless
+    /// the peer turns out to be stalled.
+    async fn wait_for_slot(&self, peer: SocketAddrV4) -> Result<(), SendFailure> {
+        loop {
+            if self.sender.is_closed() {
+                return Err(SendFailure::Closed);
+            }
+            let progress = self.progress.written.load(Ordering::Relaxed);
+            if self.dropped.load(Ordering::Relaxed) > 0 {
+                if progress == self.stalled_at.load(Ordering::Relaxed) {
+                    self.record_drop(peer);
+                    return Err(SendFailure::Dropped);
+                }
+                self.end_stall(peer);
+            }
+            let slot = async {
+                tokio::select! {
+                    slot = self.progress.slots.acquire() => {
+                        slot.map(tokio::sync::SemaphorePermit::forget).map_err(|_| SendFailure::Closed)
+                    }
+                    () = self.sender.closed() => Err(SendFailure::Closed),
+                }
+            };
+            match tokio::time::timeout(STALLED_CONNECTION_TIMEOUT, slot).await {
+                Ok(slot) => return slot,
+                // The writer is still getting bytes out: a slow peer, not a stalled one.
+                Err(_) if self.progress.written.load(Ordering::Relaxed) != progress => {}
+                Err(_) => {
+                    self.stalled_at.store(progress, Ordering::Relaxed);
+                    self.record_drop(peer);
+                    return Err(SendFailure::Dropped);
+                }
+            }
+        }
+    }
+
+    fn record_drop(&self, peer: SocketAddrV4) {
+        if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                "TCP peer {} stopped reading (nothing written to it for {:?}), dropping messages to it until it reads again",
+                peer,
+                STALLED_CONNECTION_TIMEOUT
+            );
+        }
+    }
+
+    fn end_stall(&self, peer: SocketAddrV4) {
+        if self.dropped.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped != 0 {
+            tracing::warn!(
+                "TCP peer {} reads again, {} messages to it were dropped",
+                peer,
+                dropped
+            );
+        }
+    }
+}
+
+/// Receiving side of a connection's writer queue, owned by its writer task.
+struct ConnectionReceiver {
+    receiver: mpsc::UnboundedReceiver<Outgoing>,
+    progress: Arc<ConnectionProgress>,
+}
+
+impl ConnectionReceiver {
+    /// The next message to write, in the order the messages were queued.
+    async fn recv(&mut self) -> Option<Bytes> {
+        let Outgoing { data, holds_slot } = self.receiver.recv().await?;
+        if holds_slot {
+            self.progress.slots.add_permits(1);
+        } else {
+            self.progress
+                .reply_backlog
+                .fetch_sub(byte_len(&data), Ordering::Relaxed);
+        }
+        Some(data)
+    }
+
+    /// Whether so many replies wait to be written that the peer's requests
+    /// should not be taken for now ([`REPLY_BACKLOG_LIMIT`]).
+    fn replies_backlogged(&self) -> bool {
+        self.progress.reply_backlog.load(Ordering::Relaxed) >= REPLY_BACKLOG_LIMIT
+    }
+
+    /// Write all of `buf` to `stream`, counting every byte the socket accepts
+    /// as progress, so that a peer that reads slowly can be told apart from
+    /// one that stopped reading while a large message is being written.
+    async fn write<T: TcpStream>(&self, stream: &mut T, buf: &[u8]) -> io::Result<()> {
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let n = stream.write(rest).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.progress
+                .written
+                .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+            rest = rest.get(n..).unwrap_or_default();
+        }
+        Ok(())
+    }
+}
+
+/// Sending half of one connection accepted by [`TcpServer`].
+struct ServerConnection {
+    sender: ConnectionSender,
+    /// Lets the cleanup arm verify ownership before removing the entry.
+    connection_id: u64,
+}
+
+impl ServerConnection {
+    /// Notifications may be dropped while the peer is stalled; responses and
+    /// errors never are, as a lost response would leave the peer's call
+    /// waiting forever.
+    async fn send(&self, data: Bytes, peer: SocketAddrV4) -> Result<(), SendFailure> {
+        let is_notification = Header::parse(&mut data.clone())
+            .is_some_and(|header| header.message_type.is_notification());
+        if is_notification {
+            self.sender.send(data, peer).await
+        } else {
+            self.sender.send_reliable(data)
+        }
+    }
+}
+
 /// Manages a TCP server for an offered service.
 ///
 /// This handles:
@@ -611,6 +903,7 @@ pub struct TcpSendMessage {
 /// - Reading framed SOME/IP messages from clients
 /// - Sending responses back to the correct client
 /// - Closing connections from specific peers (feat_req_someipsd_872)
+/// - Not letting a peer that stopped reading block the others (`ConnectionSender`)
 pub struct TcpServer<T: TcpStream> {
     /// Local address the server is listening on
     pub local_addr: SocketAddrV4,
@@ -652,9 +945,8 @@ impl<T: TcpStream> TcpServer<T> {
         // connection's sender (Bug [3]: blind removal on reconnect).
         let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<(SocketAddrV4, u64)>(1024);
 
-        // Track active client connections — maps peer addr to (sender, connection_id).
-        // The connection_id lets the cleanup arm verify ownership before removing.
-        let mut client_senders: HashMap<SocketAddrV4, (mpsc::Sender<Bytes>, u64)> = HashMap::new();
+        // Track active client connections by peer addr.
+        let mut client_senders: HashMap<SocketAddrV4, ServerConnection> = HashMap::new();
 
         // Track connection task handles for abort
         let client_tasks: Arc<DashMap<SocketAddrV4, tokio::task::JoinHandle<()>>> =
@@ -686,17 +978,28 @@ impl<T: TcpStream> TcpServer<T> {
                                     );
                                 }
 
+                                // Fine-grained write progress for stall detection (ConnectionSender)
+                                if let Err(e) = stream.limit_unsent_data() {
+                                    tracing::warn!(
+                                        "Failed to limit unsent data on accepted connection from {}: {}",
+                                        peer_addr, e
+                                    );
+                                }
+
                                 // Assign a unique ID to this connection.
                                 // Used by the cleanup arm to verify ownership before
                                 // removing the sender, preventing Bug [3].
                                 next_conn_id = next_conn_id.wrapping_add(1);
                                 let connection_id = next_conn_id;
 
-                                // Create per-connection response channel
-                                let (conn_send_tx, conn_send_rx) = mpsc::channel::<Bytes>(32);
+                                // Create the per-connection writer queue
+                                let (sender, outgoing) = connection_queue(CONNECTION_QUEUE_SLOTS);
 
                                 // Register this connection (sender + id)
-                                client_senders.insert(peer_addr, (conn_send_tx, connection_id));
+                                client_senders.insert(peer_addr, ServerConnection {
+                                    sender,
+                                    connection_id,
+                                });
 
                                 // Spawn task to handle this client connection
                                 let msg_tx = msg_tx.clone();
@@ -708,7 +1011,7 @@ impl<T: TcpStream> TcpServer<T> {
                                         peer_addr,
                                         local_port,
                                         msg_tx,
-                                        conn_send_rx,
+                                        outgoing,
                                         cleanup_tx_conn,
                                         connection_id,
                                         magic_cookies,
@@ -782,8 +1085,9 @@ impl<T: TcpStream> TcpServer<T> {
                     // Route responses to the appropriate client connection - exit when channel closes
                     msg = send_rx.recv() => {
                         if let Some(send_msg) = msg {
-                            if let Some((sender, _)) = client_senders.get(&send_msg.to) {
-                                if sender.send(send_msg.data).await.is_err() {
+                            if let Some(connection) = client_senders.get(&send_msg.to) {
+                                // A dropped notification is already logged by the sender.
+                                if matches!(connection.send(send_msg.data, send_msg.to).await, Err(SendFailure::Closed)) {
                                     tracing::warn!("Failed to send response to {}: connection closed", send_msg.to);
                                 }
                             } else {
@@ -805,7 +1109,7 @@ impl<T: TcpStream> TcpServer<T> {
                     Some((addr, conn_id)) = cleanup_rx.recv() => {
                         let should_remove = client_senders
                             .get(&addr)
-                            .is_some_and(|entry| entry.1 == conn_id);
+                            .is_some_and(|connection| connection.connection_id == conn_id);
                         if should_remove {
                             tracing::debug!(
                                 "TCP server on port {}: cleaning up sender for {} (connection_id={})",
@@ -837,6 +1141,10 @@ impl<T: TcpStream> TcpServer<T> {
 /// Reads messages and forwards them to the runtime, while also
 /// handling outgoing responses.
 ///
+/// While more than [`REPLY_BACKLOG_LIMIT`] bytes of replies wait to be written,
+/// the peer's requests are neither forwarded nor read, so a peer that does not
+/// read its replies cannot make the server queue them without limit.
+///
 /// When `magic_cookies` is enabled:
 /// - Each write is prepended with a Magic Cookie (`feat_req_someip_591`)
 /// - Magic Cookies in received data are skipped (`feat_req_someip_586`)
@@ -849,7 +1157,7 @@ async fn handle_tcp_connection<T: TcpStream>(
     peer_addr: SocketAddrV4,
     local_port: u16,
     msg_tx: mpsc::Sender<ServerTcpMessage>,
-    mut response_rx: mpsc::Receiver<Bytes>,
+    mut outgoing: ConnectionReceiver,
     cleanup_tx: mpsc::Sender<(SocketAddrV4, u64)>,
     connection_id: u64,
     magic_cookies: bool,
@@ -858,9 +1166,37 @@ async fn handle_tcp_connection<T: TcpStream>(
     let mut read_buf = [0u8; 8192];
 
     'connection: loop {
+        // Forward buffered requests, unless their replies are piling up unread
+        while !outgoing.replies_backlogged() {
+            match next_tcp_frame(&mut read_buffer) {
+                TcpFrame::Message(message_data) => {
+                    // TODO: Weird to put the ids here, since the socket can be reused
+                    let msg = ServerTcpMessage {
+                        data: message_data.freeze(),
+                        from: peer_addr,
+                        local_port,
+                    };
+                    if msg_tx.send(msg).await.is_err() {
+                        tracing::debug!("SomeIp closed, stopping TCP connection handler");
+                        break;
+                    }
+                }
+                TcpFrame::Incomplete => break,
+                TcpFrame::InvalidLength(length) => {
+                    tracing::warn!(
+                        "Invalid SOME/IP length {} from {} on server port {}, closing TCP connection",
+                        length,
+                        peer_addr,
+                        local_port
+                    );
+                    break 'connection;
+                }
+            }
+        }
+
         tokio::select! {
             // Read from client
-            result = stream.read(&mut read_buf) => {
+            result = stream.read(&mut read_buf), if !outgoing.replies_backlogged() => {
                 match result {
                     Ok(0) => {
                         // Connection closed
@@ -872,32 +1208,6 @@ async fn handle_tcp_connection<T: TcpStream>(
                         if let Some(received) = read_buf.get(..n) {
                             read_buffer.extend_from_slice(received);
                         }
-
-                        // Try to parse complete messages
-                        loop {
-                            match next_tcp_frame(&mut read_buffer) {
-                                TcpFrame::Message(message_data) => {
-                                    // TODO: Weird to put the ids here, since the socket can be reused
-                                    let msg = ServerTcpMessage {
-                                        data: message_data.freeze(),
-                                        from: peer_addr,
-                                        local_port,
-                                    };
-                                    if msg_tx.send(msg).await.is_err() {
-                                        tracing::debug!("SomeIp closed, stopping TCP connection handler");
-                                        break;
-                                    }
-                                }
-                                TcpFrame::Incomplete => break,
-                                TcpFrame::InvalidLength(length) => {
-                                    tracing::warn!(
-                                        "Invalid SOME/IP length {} from {} on server port {}, closing TCP connection",
-                                        length, peer_addr, local_port
-                                    );
-                                    break 'connection;
-                                }
-                            }
-                        }
                     }
                     Err(e) => {
                         tracing::error!("TCP read error from {} on server port {}: {}",
@@ -907,8 +1217,8 @@ async fn handle_tcp_connection<T: TcpStream>(
                 }
             }
 
-            // Write responses to client
-            data = response_rx.recv() => {
+            // Write responses and notifications to client, in the order they were sent
+            data = outgoing.recv() => {
                 let Some(data) = data else {
                     // Channel closed - runtime is shutting down
                     tracing::debug!("Response channel closed, closing TCP connection to {}", peer_addr);
@@ -917,13 +1227,13 @@ async fn handle_tcp_connection<T: TcpStream>(
                 // Prepend Magic Cookie if enabled (feat_req_someip_591)
                 if magic_cookies {
                     let cookie = magic_cookie_server();
-                    if let Err(e) = stream.write_all(&cookie).await {
+                    if let Err(e) = outgoing.write(&mut stream, &cookie).await {
                         tracing::error!("TCP write error (magic cookie) to {} on server port {}: {}",
                             peer_addr, local_port, e);
                         break;
                     }
                 }
-                if let Err(e) = stream.write_all(&data).await {
+                if let Err(e) = outgoing.write(&mut stream, &data).await {
                     tracing::error!("TCP write error to {} on server port {}: {}",
                         peer_addr, local_port, e);
                     break;
@@ -940,6 +1250,7 @@ async fn handle_tcp_connection<T: TcpStream>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::MessageType;
 
     /// Build a SOME/IP request header carrying `length` in its Length field.
     fn header_with_length(length: u32) -> Vec<u8> {
@@ -1056,5 +1367,588 @@ mod tests {
 
         assert_eq!(next_tcp_frame(&mut buffer), TcpFrame::Incomplete);
         assert_eq!(buffer.as_ref(), header.as_slice());
+    }
+
+    /// Messages flooded to the stalled peer: many more than the kernel socket
+    /// buffers, the per-connection queue and the server's send queue hold.
+    const FLOOD_MESSAGES: u32 = 500;
+    const FLOOD_MESSAGE_SIZE: usize = 60_000;
+    /// Generous bound for operations that must not wait on the stalled peer.
+    const NOT_BLOCKED: Duration = Duration::from_secs(5);
+
+    async fn within<F: Future>(what: &str, future: F) -> io::Result<F::Output> {
+        tokio::time::timeout(NOT_BLOCKED, future)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{what} did not complete within {NOT_BLOCKED:?}"),
+                )
+            })
+    }
+
+    async fn send(
+        server: &TcpServer<tokio::net::TcpStream>,
+        what: &str,
+        msg: TcpSendMessage,
+    ) -> io::Result<()> {
+        within(what, server.send_tx.send(msg))
+            .await?
+            .map_err(|_| io::Error::other("TCP server stopped"))
+    }
+
+    /// Connect to `server` and wait until it has registered the connection:
+    /// a request is forwarded only by a registered connection's handler.
+    async fn connect_registered(
+        socket: tokio::net::TcpSocket,
+        server: SocketAddrV4,
+        requests: &mut mpsc::Receiver<ServerTcpMessage>,
+    ) -> io::Result<(tokio::net::TcpStream, SocketAddrV4)> {
+        let mut stream = socket.connect(server.into()).await?;
+        let local = TcpStream::local_addr(&stream)?;
+        stream.write_all(&message(b"hello")).await?;
+        let request = within("request forwarding", requests.recv())
+            .await?
+            .ok_or_else(|| io::Error::other("TCP server stopped"))?;
+        assert_eq!(request.from, local);
+        Ok((stream, local))
+    }
+
+    /// A SOME/IP message of `size` bytes whose payload starts with `seq`.
+    fn numbered_message(message_type: MessageType, seq: u32, size: usize) -> Bytes {
+        let length = u32::try_from(size - 8).unwrap_or(u32::MAX);
+        let mut data = vec![0x12, 0x34, 0x80, 0x01];
+        data.extend_from_slice(&length.to_be_bytes());
+        data.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x01, 0x01, message_type as u8, 0x00]);
+        data.extend_from_slice(&seq.to_be_bytes());
+        data.resize(size, 0);
+        data.into()
+    }
+
+    fn flood_message(seq: u32) -> Bytes {
+        numbered_message(MessageType::Notification, seq, FLOOD_MESSAGE_SIZE)
+    }
+
+    /// Read one SOME/IP message, returning its message type and number.
+    async fn read_numbered(stream: &mut tokio::net::TcpStream) -> io::Result<(u8, u32)> {
+        let mut header = [0u8; Header::SIZE];
+        tokio::io::AsyncReadExt::read_exact(stream, &mut header).await?;
+        let length = parse_someip_length(&header).unwrap_or(8) as usize;
+        let mut rest = vec![0u8; length.saturating_sub(8)];
+        tokio::io::AsyncReadExt::read_exact(stream, &mut rest).await?;
+        let seq = rest.first_chunk().map_or(0, |seq| u32::from_be_bytes(*seq));
+        Ok((header.get(14).copied().unwrap_or_default(), seq))
+    }
+
+    /// Send `FLOOD_MESSAGES` numbered notifications to a peer that does not
+    /// read. The whole flood must complete within `NOT_BLOCKED` although the
+    /// peer's buffers fill up: once the peer counts as stalled, its messages
+    /// are dropped without waiting, so the stall costs the sender one
+    /// `STALLED_CONNECTION_TIMEOUT`, not one per message.
+    /// Returns how many sends reported an error (a dropped message).
+    async fn flood<Fut>(mut send: impl FnMut(Bytes) -> Fut) -> io::Result<u32>
+    where
+        Fut: Future<Output = io::Result<()>>,
+    {
+        within("flood to the stalled peer", async {
+            let mut failed = 0;
+            for seq in 0..FLOOD_MESSAGES {
+                if send(flood_message(seq)).await.is_err() {
+                    failed += 1;
+                }
+            }
+            failed
+        })
+        .await
+    }
+
+    /// Read messages from `stream` until a notification numbered
+    /// `FLOOD_MESSAGES` or later (sent after the reader resumed) arrived and,
+    /// if `responses` > 0, that many responses. Notifications may be missing,
+    /// but never reordered, duplicated or cut.
+    async fn read_until_resumed(
+        mut stream: tokio::net::TcpStream,
+        mut responses: u32,
+    ) -> io::Result<()> {
+        let mut previous = None;
+        let mut resumed = false;
+        while !resumed || responses > 0 {
+            let (message_type, seq) = read_numbered(&mut stream).await?;
+            if message_type == MessageType::Response as u8 {
+                responses = responses.saturating_sub(1);
+                continue;
+            }
+            assert!(
+                previous.is_none_or(|previous| seq > previous),
+                "message {seq} after {previous:?}: reordered or duplicated"
+            );
+            resumed |= seq >= FLOOD_MESSAGES;
+            previous = Some(seq);
+        }
+        Ok(())
+    }
+
+    /// Let the stalled peer read again and keep sending until a message sent
+    /// after that reaches it (and `responses` responses did): the connection
+    /// must survive the stall.
+    async fn resume<Fut>(
+        stalled: tokio::net::TcpStream,
+        responses: u32,
+        mut send: impl FnMut(Bytes) -> Fut,
+    ) -> io::Result<()>
+    where
+        Fut: Future<Output = io::Result<()>>,
+    {
+        let mut reader = tokio::spawn(read_until_resumed(stalled, responses));
+        let mut seq = FLOOD_MESSAGES;
+        within("delivery after the stalled peer reads again", async {
+            loop {
+                tokio::select! {
+                    read = &mut reader => return read.map_err(io::Error::other)?,
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {
+                        // May still be dropped until the writer gets going again.
+                        let _ = within("send after resume", send(flood_message(seq))).await?;
+                        seq += 1;
+                    }
+                }
+            }
+        })
+        .await?
+    }
+
+    /// A peer that stops reading its socket (e.g. an ECU that lost power
+    /// without sending FIN, or a client whose runtime is blocked for a while)
+    /// must not stall the server's send path: sends for it complete and other
+    /// connections keep being served. Its connection stays open, so delivery
+    /// resumes once it reads again.
+    #[test_log::test(tokio::test)]
+    async fn stalled_peer_does_not_block_other_connections() -> io::Result<()> {
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+        let (requests_tx, mut requests) = mpsc::channel(8);
+        let server = TcpServer::<tokio::net::TcpStream>::spawn(listener, requests_tx, false, None)?;
+
+        let stalled_socket = tokio::net::TcpSocket::new_v4()?;
+        stalled_socket.set_recv_buffer_size(4096)?;
+        let (stalled, stalled_addr) =
+            connect_registered(stalled_socket, server.local_addr, &mut requests).await?;
+        let (mut healthy, healthy_addr) = connect_registered(
+            tokio::net::TcpSocket::new_v4()?,
+            server.local_addr,
+            &mut requests,
+        )
+        .await?;
+        let server = &server;
+        let send_to_stalled = move |data| async move {
+            let msg = TcpSendMessage {
+                data,
+                to: stalled_addr,
+            };
+            server
+                .send_tx
+                .send(msg)
+                .await
+                .map_err(|_| io::Error::other("TCP server stopped"))
+        };
+
+        flood(send_to_stalled).await?;
+
+        let response = message(b"response");
+        let msg = TcpSendMessage {
+            data: Bytes::from(response.clone()),
+            to: healthy_addr,
+        };
+        send(server, "send to the healthy peer", msg).await?;
+        let mut received = vec![0u8; response.len()];
+        within(
+            "response to the healthy peer",
+            tokio::io::AsyncReadExt::read_exact(&mut healthy, &mut received),
+        )
+        .await??;
+        assert_eq!(received, response);
+
+        // A response must reach the stalled peer once it reads again: only
+        // notifications may be dropped, a lost response would leave a call
+        // waiting forever.
+        let msg = TcpSendMessage {
+            data: numbered_message(MessageType::Response, 0, 64),
+            to: stalled_addr,
+        };
+        send(server, "response to the stalled peer", msg).await?;
+
+        resume(stalled, 1, send_to_stalled).await
+    }
+
+    /// Messages reach a peer in the order the runtime sent them, whatever
+    /// their type: a response sent after notifications must not overtake them
+    /// (a client may rely on having the notification once the call returns).
+    #[test_log::test(tokio::test)]
+    async fn response_does_not_overtake_earlier_notifications() -> io::Result<()> {
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+        let (requests_tx, mut requests) = mpsc::channel(8);
+        let server = TcpServer::<tokio::net::TcpStream>::spawn(listener, requests_tx, false, None)?;
+        let (mut peer, peer_addr) = connect_registered(
+            tokio::net::TcpSocket::new_v4()?,
+            server.local_addr,
+            &mut requests,
+        )
+        .await?;
+
+        let mut sent = Vec::new();
+        for seq in 0..6 {
+            let msg = TcpSendMessage {
+                data: flood_message(seq),
+                to: peer_addr,
+            };
+            send(&server, "notification", msg).await?;
+            sent.push((MessageType::Notification as u8, seq));
+        }
+        let msg = TcpSendMessage {
+            data: numbered_message(MessageType::Response, 100, 64),
+            to: peer_addr,
+        };
+        send(&server, "response", msg).await?;
+        sent.push((MessageType::Response as u8, 100));
+
+        let mut received = Vec::new();
+        for _ in 0..sent.len() {
+            received.push(within("message", read_numbered(&mut peer)).await??);
+        }
+        assert_eq!(received, sent);
+        Ok(())
+    }
+
+    /// A peer that pipelines requests but does not read the replies cannot
+    /// make the server queue replies without limit: past a bounded backlog the
+    /// server stops taking its requests, and goes on once it reads again.
+    #[test_log::test(tokio::test)]
+    async fn unread_replies_pause_request_intake() -> io::Result<()> {
+        const REQUESTS: u32 = 4000;
+        const REPLY_SIZE: usize = 16 * 1024;
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+        let (requests_tx, mut requests) = mpsc::channel(8);
+        let server = TcpServer::<tokio::net::TcpStream>::spawn(listener, requests_tx, false, None)?;
+        let peer_socket = tokio::net::TcpSocket::new_v4()?;
+        peer_socket.set_recv_buffer_size(4096)?;
+        let (mut peer, _) =
+            connect_registered(peer_socket, server.local_addr, &mut requests).await?;
+
+        // Answer every request the server forwards, like a service would.
+        let answered = Arc::new(AtomicU64::new(0));
+        let driver = {
+            let answered = Arc::clone(&answered);
+            let send_tx = server.send_tx.clone();
+            tokio::spawn(async move {
+                while let Some(request) = requests.recv().await {
+                    let seq =
+                        u32::try_from(answered.fetch_add(1, Ordering::Relaxed)).unwrap_or(u32::MAX);
+                    let msg = TcpSendMessage {
+                        data: numbered_message(MessageType::Response, seq, REPLY_SIZE),
+                        to: request.from,
+                    };
+                    if send_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+
+        let pipelined: Vec<u8> = (0..REQUESTS).flat_map(|_| message(b"")).collect();
+        within("pipelining requests", peer.write_all(&pipelined)).await??;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let answered_unread = answered.load(Ordering::Relaxed);
+        assert!(
+            answered_unread < 1000,
+            "{answered_unread} requests taken from a peer that reads none of the replies"
+        );
+
+        for expected in 0..REQUESTS {
+            let (message_type, seq) = within("reply", read_numbered(&mut peer)).await??;
+            assert_eq!((message_type, seq), (MessageType::Response as u8, expected));
+        }
+        driver.abort();
+        Ok(())
+    }
+
+    /// A response queued just before the server shuts down (e.g. a StopOffer
+    /// right after replying) is still written before the connection closes;
+    /// otherwise the peer's call would wait forever.
+    #[test_log::test(tokio::test)]
+    async fn reply_queued_before_shutdown_is_delivered() -> io::Result<()> {
+        for run in 0..50 {
+            let listener =
+                tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+            let (requests_tx, mut requests) = mpsc::channel(8);
+            let server =
+                TcpServer::<tokio::net::TcpStream>::spawn(listener, requests_tx, false, None)?;
+            let (mut peer, peer_addr) = connect_registered(
+                tokio::net::TcpSocket::new_v4()?,
+                server.local_addr,
+                &mut requests,
+            )
+            .await?;
+
+            let msg = TcpSendMessage {
+                data: numbered_message(MessageType::Response, run, 64),
+                to: peer_addr,
+            };
+            send(&server, "response", msg).await?;
+            drop(server);
+
+            let mut received = Vec::new();
+            within(
+                "end of the connection",
+                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received),
+            )
+            .await??;
+            assert_eq!(
+                received,
+                numbered_message(MessageType::Response, run, 64),
+                "run {run}: response lost when the server shut down"
+            );
+        }
+        Ok(())
+    }
+
+    /// A burst far larger than the per-connection queue reaches a peer that
+    /// keeps reading completely and in order: only a stalled peer loses messages.
+    #[test_log::test(tokio::test)]
+    async fn burst_to_reading_peer_is_delivered_completely() -> io::Result<()> {
+        const BURST: u32 = 300;
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+        let (requests_tx, mut requests) = mpsc::channel(8);
+        let server = TcpServer::<tokio::net::TcpStream>::spawn(listener, requests_tx, false, None)?;
+        let (mut peer, peer_addr) = connect_registered(
+            tokio::net::TcpSocket::new_v4()?,
+            server.local_addr,
+            &mut requests,
+        )
+        .await?;
+
+        let reader = tokio::spawn(async move {
+            for expected in 0..BURST {
+                let (_, seq) = read_numbered(&mut peer).await?;
+                assert_eq!(seq, expected, "burst message lost or reordered");
+            }
+            io::Result::Ok(())
+        });
+        for seq in 0..BURST {
+            let msg = TcpSendMessage {
+                data: flood_message(seq),
+                to: peer_addr,
+            };
+            send(&server, "burst send", msg).await?;
+        }
+        within("burst delivery", reader)
+            .await?
+            .map_err(io::Error::other)?
+    }
+
+    /// A server that stops reading must not block the client's sends (the
+    /// runtime's event loop awaits them), a dropped request must be reported
+    /// to the sender, and the connection keeps working once the server reads
+    /// again.
+    #[test_log::test(tokio::test)]
+    async fn stalled_server_does_not_block_client_sends() -> io::Result<()> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_recv_buffer_size(4096)?;
+        socket.bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
+        let listener = socket.listen(8)?;
+        let target = TcpListener::local_addr(&listener)?;
+        let (msg_tx, _msg_rx) = mpsc::channel(8);
+        let (cleanup_tx, _cleanup_rx) = mpsc::channel(8);
+        let pool = TcpConnectionPool::<tokio::net::TcpStream>::new(msg_tx, cleanup_tx, false, None);
+        within(
+            "connect",
+            pool.ensure_connected(target, 0, Ipv4Addr::UNSPECIFIED, PortSpec::Any),
+        )
+        .await??;
+        let (stalled, _) = within("accept", listener.accept()).await??;
+        let pool = &pool;
+        let send_to_stalled = move |data| pool.send(target, data);
+
+        let dropped = flood(send_to_stalled).await?;
+        assert!(dropped > 0, "dropped requests must be reported as errors");
+        resume(stalled, 0, send_to_stalled).await
+    }
+
+    /// A peer that keeps reading but needs longer than
+    /// `STALLED_CONNECTION_TIMEOUT` to take one message (a large message or a
+    /// slow link) is not stalled: none of its messages are dropped.
+    #[test_log::test(tokio::test)]
+    async fn slow_but_reading_peer_loses_nothing() -> io::Result<()> {
+        const MESSAGES: u8 = 3;
+        let (sender, mut outgoing) = connection_queue(1);
+        let writer = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some(message) = outgoing.recv().await {
+                // The socket accepts the message bit by bit over 1.3 s.
+                for _ in 0..13 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    outgoing.progress.written.fetch_add(1, Ordering::Relaxed);
+                }
+                received.extend_from_slice(&message);
+            }
+            received
+        });
+
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        for seq in 0..MESSAGES {
+            let queued = sender.send(Bytes::from(vec![seq]), peer).await;
+            assert!(queued.is_ok(), "connection closed");
+        }
+        drop(sender);
+
+        let received = writer.await.map_err(io::Error::other)?;
+        assert_eq!(received, (0..MESSAGES).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// Counts the WARN events emitted on the current thread while it is the
+    /// thread's default subscriber.
+    struct WarningCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Once a peer counts as stalled, its messages are dropped without
+    /// waiting. The stall is reported once when it starts and once when the
+    /// writer gets bytes out again, not once per dropped message: a dead peer
+    /// would otherwise flood the log.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_is_reported_once_and_dropped_without_waiting() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = WarningCounter(Arc::clone(&warnings));
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(counter));
+        let warned = || warnings.load(Ordering::Relaxed);
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        let message = |seq: u8| Bytes::from(vec![seq]);
+        let (sender, mut outgoing) = connection_queue(1);
+        assert!(
+            sender.send(message(0), peer).await.is_ok(),
+            "connection closed"
+        );
+
+        // No byte gets written: the peer counts as stalled after the timeout...
+        // (bounded: a sender that never gives up must fail, not hang the test)
+        let start = tokio::time::Instant::now();
+        let dropped =
+            tokio::time::timeout(Duration::from_secs(5), sender.send(message(1), peer)).await;
+        assert!(
+            matches!(dropped, Ok(Err(SendFailure::Dropped))),
+            "message 1 not dropped"
+        );
+        assert!(start.elapsed() >= STALLED_CONNECTION_TIMEOUT);
+        assert_eq!(warned(), 1, "start of the stall not reported once");
+
+        // ...and from then on its messages are dropped at once.
+        let start = tokio::time::Instant::now();
+        let dropped = sender.send(message(2), peer).await;
+        assert!(
+            matches!(dropped, Err(SendFailure::Dropped)),
+            "message 2 not dropped"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO, "waited for a stalled peer");
+        assert_eq!(warned(), 1, "reported again while still stalled");
+
+        // The writer gets part of message 0 out: the peer reads again, and the
+        // next message waits for the writer to take message 0. Every read from
+        // the queue is bounded: a message that never reaches it must fail the
+        // test, not park it forever.
+        async fn take(
+            outgoing: &mut ConnectionReceiver,
+        ) -> Result<Option<Bytes>, tokio::time::error::Elapsed> {
+            tokio::time::timeout(Duration::from_secs(5), outgoing.recv()).await
+        }
+        outgoing.progress.written.fetch_add(1, Ordering::Relaxed);
+        let (queued, taken) = tokio::join!(sender.send(message(3), peer), take(&mut outgoing));
+        assert!(
+            queued.is_ok(),
+            "message 3 not queued after the peer read again"
+        );
+        assert_eq!(warned(), 2, "end of the stall not reported once");
+        drop(sender);
+
+        let rest = [take(&mut outgoing).await, take(&mut outgoing).await];
+        assert_eq!(taken, Ok(Some(message(0))));
+        assert_eq!(rest, [Ok(Some(message(3))), Ok(None)]);
+    }
+
+    /// A peer that reads steadily but far slower than the server sends
+    /// (16 KiB every 20 ms) keeps receiving every notification: the server
+    /// waits for it instead of counting it as stalled, although the kernel
+    /// reports free send-buffer space to a blocked writer only in large steps.
+    /// The reader stops once nothing arrived for `NOT_BLOCKED`, so a lost
+    /// notification fails the test in seconds instead of hanging it.
+    #[cfg(target_os = "linux")]
+    #[test_log::test(tokio::test)]
+    async fn slow_steady_reader_receives_every_notification() -> io::Result<()> {
+        const MESSAGES: u32 = 120;
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
+        let (requests_tx, mut requests) = mpsc::channel(8);
+        let server = TcpServer::<tokio::net::TcpStream>::spawn(listener, requests_tx, false, None)?;
+        let (mut peer, peer_addr) = connect_registered(
+            tokio::net::TcpSocket::new_v4()?,
+            server.local_addr,
+            &mut requests,
+        )
+        .await?;
+
+        let reader = tokio::spawn(async move {
+            let mut buffer = BytesMut::new();
+            let mut chunk = vec![0u8; 16 * 1024];
+            let mut received = Vec::new();
+            while received.last() != Some(&(MESSAGES - 1)) {
+                let Ok(read) = tokio::time::timeout(NOT_BLOCKED, peer.read(&mut chunk)).await
+                else {
+                    break;
+                };
+                let n = read?;
+                if n == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(chunk.get(..n).unwrap_or_default());
+                while let TcpFrame::Message(frame) = next_tcp_frame(&mut buffer) {
+                    let seq = frame
+                        .get(Header::SIZE..)
+                        .and_then(|payload| payload.first_chunk());
+                    received.push(seq.map_or(u32::MAX, |seq| u32::from_be_bytes(*seq)));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            io::Result::Ok(received)
+        });
+        for seq in 0..MESSAGES {
+            let msg = TcpSendMessage {
+                data: flood_message(seq),
+                to: peer_addr,
+            };
+            server
+                .send_tx
+                .send(msg)
+                .await
+                .map_err(|_| io::Error::other("TCP server stopped"))?;
+        }
+
+        let received = tokio::time::timeout(Duration::from_secs(30), reader)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "notifications missing"))?
+            .map_err(io::Error::other)??;
+        assert_eq!(received, (0..MESSAGES).collect::<Vec<_>>());
+        Ok(())
     }
 }

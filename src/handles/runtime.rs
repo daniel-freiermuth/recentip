@@ -55,6 +55,11 @@ pub(crate) struct RuntimeInner {
     /// All handle operations (find, offer, call, etc.) send commands through
     /// this channel. The runtime's event loop receives and processes them.
     pub(crate) cmd_tx: mpsc::Sender<Command>,
+    /// Channel for the unsubscribes of dropped `Subscription`s.
+    ///
+    /// Unbounded because `Drop` cannot wait for capacity; see
+    /// [`UnsubscribeEventgroup`](crate::runtime::UnsubscribeEventgroup).
+    pub(crate) unsubscribe_tx: mpsc::UnboundedSender<crate::runtime::UnsubscribeEventgroup>,
     /// `SomeIp` configuration (for static proxy creation)
     pub(crate) config: crate::config::RuntimeConfig,
     /// Discovered services (shared for is_offer_alive() checks)
@@ -170,7 +175,7 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
         } else {
             SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.sd_port)
         };
-        let sd_multicast_socket = U::bind(mc_bind_addr).await?;
+        let sd_multicast_socket = U::bind_shared(mc_bind_addr).await?;
 
         if let Err(e) = sd_multicast_socket.set_multicast_if_v4(sd_unicast.get()) {
             tracing::warn!(
@@ -185,13 +190,16 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
         // Unicast socket: only created in dual-socket mode.
         let uc_addr = SocketAddrV4::new(sd_unicast.get(), config.sd_port);
         let sd_unicast_socket: Option<U> = if dual_socket {
-            Some(U::bind(uc_addr).await?)
+            Some(U::bind_shared(uc_addr).await?)
         } else {
             None
         };
 
         // Create command channel
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
+
+        // Create unsubscribe channel (for Subscription::drop)
+        let (unsubscribe_tx, unsubscribe_rx) = mpsc::unbounded_channel();
 
         // Create RPC message channel (for messages from UDP RPC socket tasks to runtime)
         let (method_tx, method_rx) = mpsc::channel::<RpcMessage>(100);
@@ -268,6 +276,7 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
 
         let inner = Arc::new(RuntimeInner {
             cmd_tx,
+            unsubscribe_tx,
             config: config.clone(),
             discovered: Arc::clone(&state.discovered),
         });
@@ -278,6 +287,7 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
                 sd_unicast_socket,
                 config,
                 cmd_rx,
+                unsubscribe_rx,
                 method_rx,
                 method_tx,
                 tcp_method_rx,

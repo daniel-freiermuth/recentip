@@ -27,7 +27,6 @@
 //!
 //! Run with: cargo nextest run --features turmoil sd_pubsub_offer_subscribe
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use bytes::Bytes;
 use recentip::prelude::*;
 
@@ -365,10 +364,8 @@ fn offer_triggers_subscribe_renewal() {
     sim.client("client", async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .subscribe_ttl(5)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -572,10 +569,8 @@ fn no_cyclic_subscribes_strict_631_compliance() {
 
     sim.client("client", async move {
         // Use short TTL to tempt renewal
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .subscribe_ttl(5) // 5 second TTL
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
@@ -1081,10 +1076,8 @@ fn max_ttl_subscription_no_renewal_needed() {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Configure with MAX TTL (infinite/until reboot)
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .subscribe_ttl(0xFFFFFF) // Max TTL = valid until reboot
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();

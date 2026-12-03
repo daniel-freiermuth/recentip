@@ -7,13 +7,12 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Transport, TransportPolicy};
 use crate::error::{Error, Result};
 use crate::handles::runtime::RuntimeInner;
-use crate::runtime::Command;
+use crate::runtime::{Command, UnsubscribeEventgroup};
 use crate::{Event, EventgroupId, InstanceId, OfferedEndpoints, ServiceId};
 
 /// Builder for subscribing to eventgroups.
@@ -265,42 +264,27 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        // Unsubscribe from all eventgroups (best-effort).
+        // Unsubscribe from all eventgroups.
         //
-        // Note: We use try_send because Drop cannot be async. If the command channel
-        // is full (very unlikely - 64 item capacity), the unsubscribe will fail.
-        // In that case:
-        // - We log a warning for observability
-        // - The server will eventually clean up the subscription via TTL expiry
-        // - The specification's TTL mechanism serves as a backstop for exactly this case
+        // Drop cannot be async, so the unsubscribes go through an unbounded channel:
+        // a bounded one would lose them once full (e.g. more than its capacity of
+        // eventgroups dropped on a current-thread runtime), and the runtime would
+        // keep renewing those eventgroups on every offer.
         for eventgroup in &self.eventgroups {
-            let cmd = Command::Unsubscribe {
+            let unsubscribe = UnsubscribeEventgroup {
                 service_id: self.service_id,
                 instance_id: self.instance_id,
                 major_version: self.major_version,
                 eventgroup_id: eventgroup.value(),
                 subscription_id: self.id,
             };
-            if let Err(e) = self.inner.cmd_tx.try_send(cmd) {
-                match e {
-                    TrySendError::Full(_) => {
-                        tracing::warn!(
-                            "Failed to send unsubscribe for eventgroup {} (service {:04x}:{:04x}): \
-                             command channel full. Server will clean up via TTL.",
-                            eventgroup.value(),
-                            self.service_id.value(),
-                            self.instance_id.value()
-                        );
-                    }
-                    TrySendError::Closed(_) => {
-                        // Runtime already shut down - this is expected during shutdown
-                        tracing::debug!(
-                            "Unsubscribe skipped: runtime already shut down (service {:04x}:{:04x})",
-                            self.service_id.value(),
-                            self.instance_id.value()
-                        );
-                    }
-                }
+            if self.inner.unsubscribe_tx.send(unsubscribe).is_err() {
+                // Runtime already shut down - this is expected during shutdown
+                tracing::debug!(
+                    "Unsubscribe skipped: runtime already shut down (service {:04x}:{:04x})",
+                    self.service_id.value(),
+                    self.instance_id.value()
+                );
             }
         }
     }

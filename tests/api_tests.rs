@@ -1,6 +1,5 @@
 //! Basic API tests using turmoil for network simulation.
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use crate::helpers::configure_tracing;
 use recentip::handle::ServiceEvent;
 use recentip::{EventId, EventgroupId, InstanceId, MethodId, OfferedEndpoints, ServiceId};
@@ -415,18 +414,12 @@ fn library_auto_renews_subscription() {
         let start = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("client")
             .subscribe_ttl(2)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
             .start_turmoil()
             .await
             .unwrap();
-        let proxy = runtime.find(PUBSUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(PUBSUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription = proxy.subscribe(eventgroup).await.unwrap();
@@ -623,13 +616,12 @@ fn subscribe_returns_error_on_nack() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(PUBSUB_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(PUBSUB_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
 
@@ -2064,9 +2056,7 @@ fn test_is_offer_alive_ttl_expiration() {
     sim.host("server", move || {
         let server_stopped = Arc::clone(&server_stopped_clone);
         async move {
-            let runtime = recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+            let runtime = crate::helpers::turmoil_builder("server")
                 .offer_ttl(3) // Short TTL for testing (3 seconds)
                 .start_turmoil()
                 .await
@@ -2141,9 +2131,7 @@ fn test_is_offer_alive_ttl_cleanup() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .offer_ttl(5) // TTL: 5 seconds
             .cyclic_offer_delay(10_000) // Cyclic delay: 10 seconds (exceeds TTL!)
             .start_turmoil()
@@ -2378,9 +2366,7 @@ fn test_start_rejects_zero_ttls_and_cyclic_delay() {
             .build();
 
         sim.client("node", async move {
-            let builder = recentip::configure()
-                .sd_multicast_group(DEFAULT_SD_MULTICAST)
-                .sd_unicast(crate::helpers::unicast(turmoil::lookup("node")));
+            let builder = crate::helpers::turmoil_builder("node");
             let result = configure(builder).start_turmoil().await;
 
             match result {

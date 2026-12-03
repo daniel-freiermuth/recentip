@@ -5,7 +5,6 @@
 //!
 //! Run with: cargo nextest run --features turmoil --test sd_monitoring
 
-use crate::helpers::DEFAULT_SD_MULTICAST;
 use recentip::prelude::*;
 
 use recentip::SdEvent;
@@ -356,10 +355,8 @@ fn monitor_sd_multiple_monitors_same_runtime() {
         .build();
 
     sim.client("server", async {
-        let runtime = recentip::configure()
+        let runtime = crate::helpers::turmoil_builder("server")
             .cyclic_offer_delay(1000)
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
             .start_turmoil()
             .await
             .unwrap();
