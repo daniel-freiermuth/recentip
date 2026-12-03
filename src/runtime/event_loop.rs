@@ -1435,14 +1435,6 @@ fn handle_teardown(cmd: TeardownCommand, state: &mut RuntimeState) -> Vec<Action
     let mut actions = Vec::new();
 
     match cmd {
-        TeardownCommand::StopFind {
-            service_id,
-            instance_id,
-            major_version,
-        } => {
-            client::handle_stop_find(service_id, instance_id, major_version, state);
-        }
-
         TeardownCommand::StopOffer {
             service_id,
             instance_id,

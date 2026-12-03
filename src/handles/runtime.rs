@@ -59,7 +59,7 @@ pub(crate) struct RuntimeInner {
     /// Unbounded channel for lifecycle teardown sent from handle `Drop` impls.
     ///
     /// Separate from `cmd_tx` so a saturated command channel cannot cause a
-    /// dropped handle's `StopOffer`/`Unsubscribe`/`StopFind` to be lost.
+    /// dropped handle's `StopOffer`/`Unsubscribe` to be lost.
     /// Use [`RuntimeInner::send_teardown`].
     teardown_tx: mpsc::UnboundedSender<SequencedTeardown>,
     /// Number of commands enqueued on `cmd_tx`.

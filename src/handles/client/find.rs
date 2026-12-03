@@ -149,8 +149,6 @@ where
             service_id,
             InstanceId::Id(key.instance_id),
             key.major_version,
-            // Pass original find criteria for proper StopFind on drop
-            Some((self.instance_id, self.major_version)),
             offered_endpoints,
             sd_endpoint,
         ))
