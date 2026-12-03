@@ -66,7 +66,23 @@ mod turmoil_impl;
 /// - `local_addr`: Get the bound address
 pub trait UdpSocket: Send + Sync + Sized + 'static {
     /// Bind to the given address.
+    ///
+    /// The bind is exclusive: it fails with [`io::ErrorKind::AddrInUse`] if
+    /// another socket already holds the address. The runtime relies on that for
+    /// RPC and subscription sockets, e.g. to give each instance of a service its
+    /// own port and to skip ports in use during auto-port selection.
     fn bind(addr: SocketAddrV4) -> impl Future<Output = io::Result<Self>> + Send;
+
+    /// Bind to the given address, sharing it with other sockets bound this way.
+    ///
+    /// Used only for the Service Discovery sockets: several runtimes or
+    /// processes on one host listen on the same SD address and port.
+    ///
+    /// The default implementation calls [`bind`](Self::bind). Simulated sockets
+    /// (turmoil) inherit it because each simulated host has its own port space.
+    fn bind_shared(addr: SocketAddrV4) -> impl Future<Output = io::Result<Self>> + Send {
+        Self::bind(addr)
+    }
 
     /// Send data to the given address.
     fn send_to(

@@ -25,8 +25,13 @@ fn expect_v4(addr: SocketAddr, context: &str) -> SocketAddrV4 {
 }
 
 impl UdpSocket for tokio::net::UdpSocket {
-    #[allow(clippy::unused_async_trait_impl)] // trait requires Future; this impl is sync
     async fn bind(addr: SocketAddrV4) -> io::Result<Self> {
+        // No reuse options: a second bind of an address in use fails with AddrInUse.
+        Self::bind(addr).await
+    }
+
+    #[allow(clippy::unused_async_trait_impl)] // trait requires Future; this impl is sync
+    async fn bind_shared(addr: SocketAddrV4) -> io::Result<Self> {
         // Use socket2 to set SO_REUSEPORT before binding.
         // This allows multiple processes/runtimes to share the same port,
         // which is required for SOME/IP SD multicast to work properly.

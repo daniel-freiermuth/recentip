@@ -258,6 +258,140 @@ async fn udp_service_discovery_real_network() {
     server_handle.await.expect("Server task");
 }
 
+// ============================================================================
+// UDP RPC Port Exclusivity
+// ============================================================================
+
+/// Two runtimes on one host share `sd_unicast` and `sd_port`, and each offers
+/// one auto-port UDP service. Both start the auto-port scan at `sd_port + 1`,
+/// so the second runtime must get `AddrInUse` there and move on to the next
+/// port. A client that discovers service A must then reach service A.
+///
+/// The SD sockets of all three runtimes share `127.0.0.1:SD_PORT`; only the
+/// RPC sockets must be exclusive. If the RPC bind also shared the port, the
+/// second runtime would take over `sd_port + 1` and answer requests for
+/// service A with `E_UNKNOWN_SERVICE`.
+#[tokio::test]
+async fn udp_auto_port_skips_port_held_by_other_runtime_real_network() {
+    // Below the Linux default ephemeral range (32768–60999); SD_PORT + 1 and
+    // SD_PORT + 2 are the auto-assigned RPC ports.
+    const SD_PORT: u16 = 19910;
+    const SVC_A: u16 = 0x1240;
+    const SVC_B: u16 = 0x1241;
+    const SVC_VERSION: (u8, u32) = (1, 0);
+
+    let start_runtime = || async {
+        recentip::configure()
+            .sd_multicast_group("239.255.255.250".parse().unwrap())
+            .sd_unicast("127.0.0.1".parse().unwrap())
+            .sd_port(SD_PORT)
+            .start()
+            .await
+    };
+
+    let runtime_a = start_runtime().await.expect("Runtime A");
+    let mut offering_a = runtime_a
+        .offer(SVC_A, InstanceId::Id(0x0001))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp()
+        .start()
+        .await
+        .expect("Offer service A");
+
+    let runtime_b = start_runtime().await.expect("Runtime B");
+    let _offering_b = runtime_b
+        .offer(SVC_B, InstanceId::Id(0x0001))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp()
+        .start()
+        .await
+        .expect("Offer service B");
+
+    let server_task = tokio::spawn(async move {
+        if let Some(ServiceEvent::Call {
+            responder, payload, ..
+        }) = offering_a.next().await
+        {
+            let mut response = b"A:".to_vec();
+            response.extend_from_slice(&payload);
+            responder.reply(&response).expect("Reply");
+        }
+    });
+
+    let client_runtime = start_runtime().await.expect("Client runtime");
+    let proxy = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_runtime.find(SVC_A).instance(InstanceId::Id(0x0001)),
+    )
+    .await
+    .expect("Discovery timeout")
+    .expect("Service A available");
+
+    let method_id = MethodId::new(0x0001).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"ping"))
+        .await
+        .expect("Call timeout")
+        .expect("Call to service A must be answered by service A");
+
+    assert_eq!(
+        response.return_code,
+        recentip::ReturnCode::Ok,
+        "service A's port must not be taken over by runtime B"
+    );
+    assert_eq!(response.payload.as_ref(), b"A:ping");
+    server_task.await.expect("Server task");
+
+    client_runtime.shutdown().await;
+    runtime_b.shutdown().await;
+    runtime_a.shutdown().await;
+}
+
+/// Real-socket counterpart of the turmoil test
+/// `server_fixed_port_same_service_id_different_instance_fails`.
+///
+/// The SOME/IP RPC header has no `instance_id`, so two instances of one
+/// service_id cannot share a UDP port. The second `offer()` on the same fixed
+/// port must fail with `AddrInUse` instead of binding the port a second time.
+#[tokio::test]
+async fn udp_fixed_port_same_service_id_different_instance_fails_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    const SD_PORT: u16 = 19913;
+    const SERVER_UDP_PORT: u16 = 19915;
+    const SVC_ID: u16 = 0x1242;
+    const SVC_VERSION: (u8, u32) = (1, 0);
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .sd_port(SD_PORT)
+        .start()
+        .await
+        .expect("Server runtime");
+
+    let _offering1 = runtime
+        .offer(SVC_ID, InstanceId::Id(0x0001))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp_port(SERVER_UDP_PORT)
+        .start()
+        .await
+        .expect("First offer must succeed");
+
+    let result = runtime
+        .offer(SVC_ID, InstanceId::Id(0x0002))
+        .version(SVC_VERSION.0, SVC_VERSION.1)
+        .udp_port(SERVER_UDP_PORT)
+        .start()
+        .await;
+
+    assert!(
+        matches!(&result, Err(recentip::Error::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse),
+        "second offer of the same service_id on the same port must fail with AddrInUse; got: {:?}",
+        result.as_ref().err()
+    );
+
+    runtime.shutdown().await;
+}
+
 /// Receive one SOME/IP RESPONSE on `socket` and return its session ID,
 /// return code and payload.
 async fn recv_udp_response(socket: &tokio::net::UdpSocket) -> (u16, u8, Vec<u8>) {
