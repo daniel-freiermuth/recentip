@@ -258,6 +258,167 @@ async fn udp_service_discovery_real_network() {
     server_handle.await.expect("Server task");
 }
 
+/// Receive one SOME/IP RESPONSE on `socket` and return its session ID,
+/// return code and payload.
+async fn recv_udp_response(socket: &tokio::net::UdpSocket) -> (u16, u8, Vec<u8>) {
+    let mut buf = [0u8; 1500];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .expect("Response timeout")
+        .expect("recv_from");
+    let data = buf.get(..len).expect("received length within buffer");
+    let header = data.get(..16).expect("SOME/IP header");
+    assert_eq!(
+        header.get(14),
+        Some(&0x80),
+        "expected a RESPONSE: {data:02x?}"
+    );
+    let session_id = u16::from_be_bytes([header[10], header[11]]);
+    (
+        session_id,
+        header[15],
+        data.get(16..).unwrap_or_default().to_vec(),
+    )
+}
+
+/// Re-offering a service on its fixed `udp_port` while the stopped offering
+/// still owes a response.
+///
+/// The pending response keeps the old RPC socket open (its context holds the
+/// socket's sender), so binding the port again would fail with `AddrInUse`
+/// for as long as the response is outstanding. The new offering must take
+/// over the still-open socket: the pending response is still delivered, and
+/// new requests reach the new offering.
+#[tokio::test]
+async fn udp_reoffer_fixed_port_while_response_pending_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    const SD_PORT: u16 = 19916;
+    const SERVER_UDP_PORT: u16 = 19918;
+    const SVC_ID: u16 = 0x1243;
+    const METHOD_ID: u16 = 0x0001;
+    let server_addr: SocketAddr = format!("127.0.0.1:{SERVER_UDP_PORT}").parse().unwrap();
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .sd_port(SD_PORT)
+        .start()
+        .await
+        .expect("Server runtime");
+    let offer = || {
+        runtime
+            .offer(SVC_ID, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp_port(SERVER_UDP_PORT)
+            .start()
+    };
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let mut offering = offer().await.expect("First offer");
+    let request = crate::helpers::SomeIpPacketBuilder::request(SVC_ID, METHOD_ID).session_id(1);
+    client.send_to(&request.build(), server_addr).await.unwrap();
+    let Some(ServiceEvent::Call {
+        responder: pending, ..
+    }) = tokio::time::timeout(Duration::from_secs(5), offering.next())
+        .await
+        .expect("Call timeout")
+    else {
+        panic!("expected a Call on the first offering");
+    };
+
+    drop(offering);
+    // Not a race: the old socket stays bound until `pending` is answered.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut offering = offer()
+        .await
+        .expect("re-offer on the same fixed port must succeed while a response is pending");
+
+    pending.reply(b"old").expect("Reply");
+    assert_eq!(recv_udp_response(&client).await, (1, 0x00, b"old".to_vec()));
+
+    let request = crate::helpers::SomeIpPacketBuilder::request(SVC_ID, METHOD_ID).session_id(2);
+    client.send_to(&request.build(), server_addr).await.unwrap();
+    let Some(ServiceEvent::Call { responder, .. }) =
+        tokio::time::timeout(Duration::from_secs(5), offering.next())
+            .await
+            .expect("Call timeout")
+    else {
+        panic!("expected a Call on the re-offered service");
+    };
+    responder.reply(b"new").expect("Reply");
+    assert_eq!(recv_udp_response(&client).await, (2, 0x00, b"new".to_vec()));
+
+    runtime.shutdown().await;
+}
+
+/// Dropping an offering and re-offering it at once on the same fixed
+/// `udp_port` must succeed every time: the runtime waits for the old socket
+/// task to release the port instead of racing it.
+#[tokio::test]
+async fn udp_reoffer_fixed_port_right_after_drop_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    const SD_PORT: u16 = 19919;
+    const SERVER_UDP_PORT: u16 = 19921;
+    const SVC_ID: u16 = 0x1244;
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .sd_port(SD_PORT)
+        .start()
+        .await
+        .expect("Server runtime");
+
+    for cycle in 0..50 {
+        let offering = runtime
+            .offer(SVC_ID, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp_port(SERVER_UDP_PORT)
+            .start()
+            .await
+            .unwrap_or_else(|e| panic!("offer in cycle {cycle} must succeed: {e:?}"));
+        drop(offering);
+    }
+
+    runtime.shutdown().await;
+}
+
+/// Once `shutdown().await` has returned, the fixed UDP RPC port is free: any
+/// socket can bind it at once, without `SO_REUSEADDR`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_fixed_port_free_after_runtime_shutdown_real_network() {
+    // Below the Linux default ephemeral range (32768–60999).
+    const SD_PORT: u16 = 19922;
+    const SERVER_UDP_PORT: u16 = 19924;
+    const SVC_ID: u16 = 0x1245;
+
+    for cycle in 0..20 {
+        let runtime = recentip::configure()
+            .sd_multicast_group("239.255.255.250".parse().unwrap())
+            .sd_unicast("127.0.0.1".parse().unwrap())
+            .sd_port(SD_PORT)
+            .start()
+            .await
+            .expect("Server runtime");
+        let _offering = runtime
+            .offer(SVC_ID, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp_port(SERVER_UDP_PORT)
+            .start()
+            .await
+            .expect("Offer service");
+        runtime.shutdown().await;
+
+        // Synchronous bind: no await point that would let the runtime's socket
+        // tasks run after shutdown() has returned.
+        let port_free = std::net::UdpSocket::bind(("127.0.0.1", SERVER_UDP_PORT));
+        assert!(
+            port_free.is_ok(),
+            "port {SERVER_UDP_PORT} must be free after shutdown (cycle {cycle}): {port_free:?}"
+        );
+    }
+}
+
 // ============================================================================
 // TCP Tests
 // ============================================================================

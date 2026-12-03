@@ -406,6 +406,19 @@ pub struct DedicatedSubscriptionSocket {
     pub(crate) events_tx: mpsc::WeakSender<crate::Event>,
 }
 
+/// Task of a server-side UDP RPC socket.
+///
+/// The task owns the socket, so its port stays bound until the task has ended. It ends
+/// once every sender of its channel is gone: the `OfferedService`s using the socket and
+/// the `ResponseContext`s of requests on it that still await a response.
+pub struct ServerUdpRpcSocket {
+    pub(crate) task: tokio::task::JoinHandle<()>,
+    /// Local endpoint the socket is bound to.
+    pub(crate) endpoint: SocketAddrV4,
+    /// Weak handle to the task's send channel; does not keep the socket open.
+    pub(crate) send_tx: mpsc::WeakSender<RpcSendMessage>,
+}
+
 /// Pending RPC call (client-side)
 pub struct PendingCall {
     pub(crate) response: oneshot::Sender<Result<crate::Response>>,
@@ -550,6 +563,11 @@ pub struct RuntimeState {
     /// Before binding a fixed port again, the subscribe path awaits such a task here
     /// instead of racing it.
     pub(crate) dedicated_subscription_sockets: HashMap<u16, DedicatedSubscriptionSocket>,
+    /// Task of every server-side UDP RPC socket, keyed by its bound port. After its
+    /// offering stopped, a socket stays open while a response on it is pending, and its
+    /// task may still hold the port for a moment after the last sender is gone. Offering
+    /// on that fixed port again takes over the open socket or awaits the task here.
+    pub(crate) server_udp_rpc_sockets: HashMap<u16, ServerUdpRpcSocket>,
     payload_session_id: u16,
     /// TCP connection keys that are in-flight (allocated but not yet committed to `subscriptions`).
     ///
@@ -603,6 +621,7 @@ impl RuntimeState {
             next_server_rpc_port: local_endpoint.port().checked_add(1).unwrap_or(1),
             subscription_endpoint_usage: HashMap::new(),
             dedicated_subscription_sockets: HashMap::new(),
+            server_udp_rpc_sockets: HashMap::new(),
             pending_tcp_conn_keys: HashMap::new(),
         }
     }
