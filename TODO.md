@@ -124,6 +124,7 @@ Items not yet scheduled:
 - The library has no call timeout: a TCP response never sent by a server (or a UDP response lost) leaves `proxy.call()` waiting forever. TCP requests that cannot be sent now fail their call (`client::fail_unsent_call`); UDP send failures still only log
 - After a TCP connection to a subscriber closes (reboot-triggered close, peer FIN/RST), nothing re-establishes the subscription: the client does not resubscribe, and the server accepts offer-triggered renewals for the old endpoint without checking that a TCP connection exists (`src/runtime/sd.rs` renew path), so the subscription never expires, never gets an event again, and every notify logs `No TCP connection for peer` (`src/tcp.rs`) at warn level. Spec path: NACK such a Subscribe, client restarts the TCP connection on NACK (feat_req_someipsd_869)
 - Two concurrent `find()` calls with the same criteria: `handle_find` (`src/runtime/client.rs`) inserts into `find_requests` keyed by the search key, so the second insert drops the first request's `notify` sender and the first `find()` returns `NotAvailable`. Keep a list of waiters per key and notify all of them
+- `sd::handle_offer` (`src/runtime/sd.rs`) still records OfferService entries carrying reserved instance 0xFFFF / major 0xFF in `state.discovered`; since `ServiceKey::matches` is one-sided they no longer satisfy specific finds, but a wildcard `find()` still returns a proxy for instance 0xFFFF. Ignore such offers at ingress (and reject `runtime.offer(svc, InstanceId::Any)` server-side)
 
 ---
 
