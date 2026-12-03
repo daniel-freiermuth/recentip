@@ -1637,7 +1637,7 @@ async fn send_stop_offers<U: UdpSocket>(
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::runtime::state::OfferedService;
+    use crate::runtime::state::{OfferedService, RpcTransportSender};
     use crate::wire::{L4Protocol, SdOption};
 
     const TARGET_A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 10), 30490);
@@ -2085,5 +2085,58 @@ mod tests {
                 "service {service_id} must advertise its own endpoints"
             );
         }
+    }
+
+    /// Once `close_udp_rpc_sockets` has returned, the port of an offered service's UDP RPC
+    /// socket is free, so `shutdown().await` can return with the port released.
+    #[allow(clippy::expect_used)]
+    #[tokio::test]
+    async fn close_udp_rpc_sockets_releases_offered_port_before_returning() {
+        let (client_rpc_tx, _) = mpsc::channel(1);
+        let mut state = RuntimeState::new(
+            "127.0.0.1:30490".parse().expect("valid addr"),
+            "127.0.0.1:49152".parse().expect("valid addr"),
+            client_rpc_tx,
+            test_config(),
+        );
+        let socket =
+            <tokio::net::UdpSocket as UdpSocket>::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind RPC socket");
+        let (rpc_tx, _rpc_rx) = mpsc::channel(1);
+        let (endpoint, send_tx) = server::spawn_rpc_socket_task(&mut state, socket, rpc_tx)
+            .expect("spawn RPC socket task");
+        let (requests_tx, _requests_rx) = mpsc::channel(1);
+        state.offered.insert(
+            ServiceKey {
+                service_id: 0x1234,
+                instance_id: 1,
+                major_version: 1,
+            },
+            OfferedService {
+                major_version: 1,
+                minor_version: 0,
+                requests_tx,
+                last_offer: tokio::time::Instant::now(),
+                udp_endpoint: Some(endpoint),
+                udp_transport: Some(RpcTransportSender::Udp(send_tx)),
+                tcp_endpoint: None,
+                tcp_transport: None,
+                tcp_close_peer_tx: None,
+                method_config: crate::config::MethodConfig::default(),
+                is_announcing: true,
+            },
+        );
+
+        server::close_udp_rpc_sockets(&mut state).await;
+
+        // Synchronous bind on a current-thread runtime: the socket task cannot run between
+        // the return of `close_udp_rpc_sockets` and this bind.
+        let rebind = std::net::UdpSocket::bind(endpoint);
+        assert!(
+            rebind.is_ok(),
+            "port {} must be free once close_udp_rpc_sockets returned: {rebind:?}",
+            endpoint.port()
+        );
     }
 }
