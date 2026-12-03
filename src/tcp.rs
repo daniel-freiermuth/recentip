@@ -1891,6 +1891,8 @@ mod tests {
     /// (16 KiB every 20 ms) keeps receiving every notification: the server
     /// waits for it instead of counting it as stalled, although the kernel
     /// reports free send-buffer space to a blocked writer only in large steps.
+    /// The reader stops once nothing arrived for `NOT_BLOCKED`, so a lost
+    /// notification fails the test in seconds instead of hanging it.
     #[cfg(target_os = "linux")]
     #[test_log::test(tokio::test)]
     async fn slow_steady_reader_receives_every_notification() -> io::Result<()> {
@@ -1911,7 +1913,11 @@ mod tests {
             let mut chunk = vec![0u8; 16 * 1024];
             let mut received = Vec::new();
             while received.last() != Some(&(MESSAGES - 1)) {
-                let n = peer.read(&mut chunk).await?;
+                let Ok(read) = tokio::time::timeout(NOT_BLOCKED, peer.read(&mut chunk)).await
+                else {
+                    break;
+                };
+                let n = read?;
                 if n == 0 {
                     break;
                 }
@@ -1938,7 +1944,7 @@ mod tests {
                 .map_err(|_| io::Error::other("TCP server stopped"))?;
         }
 
-        let received = tokio::time::timeout(Duration::from_secs(60), reader)
+        let received = tokio::time::timeout(Duration::from_secs(30), reader)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "notifications missing"))?
             .map_err(io::Error::other)??;
