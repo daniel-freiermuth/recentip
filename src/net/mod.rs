@@ -199,6 +199,26 @@ pub trait TcpStream: Send + Sized + 'static {
         let _ = config;
         Ok(())
     }
+
+    /// Report free send-buffer space as soon as the peer consumes data,
+    /// instead of only after a large part of the send buffer has drained.
+    ///
+    /// The TCP layer tells a peer that reads slowly from one that stopped
+    /// reading by the bytes the socket accepts. With Linux's default wakeup
+    /// threshold (a third of an autotuned buffer of up to
+    /// several MB), a slow but steady reader can leave a blocked writer
+    /// without any accepted byte for seconds. Called right after a connection
+    /// is established or accepted.
+    ///
+    /// The default no-op implementation is used where no such control exists,
+    /// e.g. by simulated sockets (turmoil), which have no send buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the socket option cannot be set.
+    fn limit_unsent_data(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Async TCP listener abstraction.
