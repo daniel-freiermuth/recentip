@@ -641,8 +641,9 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             if transport == Transport::Tcp {
                 // Send via TCP connection pool (establishes connection if needed)
                 tracing::debug!("Sending via TCP pool to {}", target);
-                if let Err(e) = tcp_pool.send(target, data).await {
+                if let Err(e) = tcp_pool.send(target, data.clone()).await {
                     tracing::error!("Failed to send client SOME/IP message via TCP: {}", e);
+                    client::fail_unsent_call(&data, e.into(), &mut state.pending_calls);
                 }
             } else {
                 // Client messages use dedicated client RPC socket (NOT SD socket)
