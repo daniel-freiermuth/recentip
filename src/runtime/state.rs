@@ -760,6 +760,27 @@ impl RuntimeState {
         flags
     }
 
+    /// Allocate the session ID for an outgoing SD message from the counter matching its
+    /// unicast flag (`feat_req_someipsd_41`) and set the message's Reboot flag to match it.
+    ///
+    /// The Reboot flag belongs to the session ID it travels with (`feat_req_someipsd_765`),
+    /// so it is decided here, at send time, not when the message was built: queued messages
+    /// built before a wrap but sent after it must not carry Reboot=1 with session 1, 2, ...
+    pub(crate) const fn next_sd_session_id(&mut self, message: &mut SdMessage) -> u16 {
+        let unicast = (message.flags & SdMessage::FLAG_UNICAST) != 0;
+        // Read before allocating: the message that draws 0xFFFF still belongs to the first cycle.
+        if self.sd_flags(unicast) & SdMessage::FLAG_REBOOT != 0 {
+            message.flags |= SdMessage::FLAG_REBOOT;
+        } else {
+            message.flags &= !SdMessage::FLAG_REBOOT;
+        }
+        if unicast {
+            self.next_unicast_session_id()
+        } else {
+            self.next_multicast_session_id()
+        }
+    }
+
     /// Find an existing subscription endpoint that can be reused for a new subscription.
     ///
     /// Returns Some(port) if there's an endpoint that doesn't already have a subscription
@@ -943,6 +964,7 @@ impl RuntimeState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::wire::SdEntry;
     use tokio::sync::mpsc;
 
     fn test_config() -> RuntimeConfig {
@@ -1033,6 +1055,70 @@ mod tests {
             state.multicast_has_wrapped_once,
             "multicast_has_wrapped_once should be true after second wraparound"
         );
+    }
+
+    /// feat_req_someipsd_765 / feat_req_someipsd_764: the Reboot flag must match the session
+    /// ID the message is actually sent with.
+    ///
+    /// Unicast SD messages are built (flags included) when queued, but their session ID is
+    /// allocated only when the clustered flush is sent. Two SubscribeAcks to different clients
+    /// queued while the counter is at 0xFFFF are sent with sessions 0xFFFF and 1; the second
+    /// one must not carry Reboot=1, or that client concludes we rebooted.
+    #[test_log::test]
+    fn queued_unicast_sd_reboot_flag_matches_session_assigned_at_send() {
+        let addr = "127.0.0.1:30490".parse().unwrap();
+        let client_rpc_addr = "127.0.0.1:49152".parse().unwrap();
+        let (client_rpc_tx, _) = mpsc::channel(1);
+        let mut state = RuntimeState::new(addr, client_rpc_addr, client_rpc_tx, test_config());
+        state.unicast_session_id = 0xFFFF;
+
+        let client_a: SocketAddrV4 = "127.0.0.2:30490".parse().unwrap();
+        let client_b: SocketAddrV4 = "127.0.0.3:30490".parse().unwrap();
+        // Each client's view of our unicast channel before the flush (shared counter,
+        // so each saw only some of the pre-wrap session IDs, all with Reboot=1).
+        let mut peer_views = HashMap::from([
+            (client_a, channel_with_baseline(0xFFFD, true)),
+            (client_b, channel_with_baseline(0xFFFE, true)),
+        ]);
+
+        for target in [client_a, client_b] {
+            let mut ack = SdMessage::new(state.sd_flags(true));
+            ack.add_entry(SdEntry::subscribe_eventgroup_ack(0x1234, 1, 1, 1, 3, 0));
+            state.queue_unicast_sd(ack, target);
+        }
+
+        let actions = state.flush_pending_unicast_sd();
+        assert_eq!(actions.len(), 2, "one SendSd per client");
+        for action in actions {
+            assert!(
+                matches!(action, Action::SendSd { .. }),
+                "only SendSd expected"
+            );
+            let Action::SendSd {
+                mut message,
+                target,
+            } = action
+            else {
+                continue;
+            };
+            let session_id = state.next_sd_session_id(&mut message);
+            let reboot_flag = (message.flags & SdMessage::FLAG_REBOOT) != 0;
+            assert_eq!(
+                reboot_flag,
+                session_id == 0xFFFF,
+                "session {session_id:#06X} sent with Reboot={reboot_flag}"
+            );
+            assert_eq!(
+                message.flags & !SdMessage::FLAG_REBOOT,
+                SdMessage::FLAG_UNICAST,
+                "only the Reboot bit may change at send time"
+            );
+            let peer_view = peer_views.get_mut(&target).unwrap();
+            assert!(
+                !peer_view.check_and_update(session_id, reboot_flag),
+                "{target} falsely detects a reboot at session {session_id:#06X}"
+            );
+        }
     }
 
     /// Session ID never returns 0
