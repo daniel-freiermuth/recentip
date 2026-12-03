@@ -27,7 +27,7 @@
 //! - Applies to both UDP and TCP transports
 //! - Applies to all error responses, not just application errors
 
-use bytes::{BufMut, BytesMut};
+use crate::wire_format::helpers::SomeIpPacketBuilder;
 use recentip::prelude::*;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -155,17 +155,11 @@ fn unknown_service_error_uses_server_port_udp() {
         let req_client_id = 0x0001u16;
         let req_session_id = 0x0001u16;
 
-        let mut request = BytesMut::with_capacity(24);
-        request.put_u16(req_service_id); // WRONG Service ID - should trigger E_UNKNOWN_SERVICE
-        request.put_u16(req_method_id); // Method ID
-        request.put_u32(0x00000010); // Length (16 bytes = 8 header + 8 payload)
-        request.put_u16(req_client_id); // Client ID
-        request.put_u16(req_session_id); // Session ID
-        request.put_u8(0x01); // Protocol version
-        request.put_u8(0x01); // Interface version
-        request.put_u8(0x00); // Message type: REQUEST
-        request.put_u8(0x00); // Return code
-        request.put_slice(b"testdata");
+        let request = SomeIpPacketBuilder::request(req_service_id, req_method_id)
+            .client_id(req_client_id)
+            .session_id(req_session_id)
+            .payload(b"testdata")
+            .build();
 
         rpc_socket.send_to(&request, server_addr).await?;
         tracing::info!("Sent request for unknown service 0x9999 to {}", server_addr);
@@ -344,17 +338,11 @@ fn misrouted_service_error_uses_receiving_port_udp() {
         let req_client_id = 0x0001u16;
         let req_session_id = 0x0001u16;
 
-        let mut request = BytesMut::with_capacity(24);
-        request.put_u16(req_service_id); // Service A's ID
-        request.put_u16(req_method_id); // Method ID
-        request.put_u32(0x00000010); // Length
-        request.put_u16(req_client_id); // Client ID
-        request.put_u16(req_session_id); // Session ID
-        request.put_u8(0x01); // Protocol version
-        request.put_u8(0x01); // Interface version
-        request.put_u8(0x00); // Message type: REQUEST
-        request.put_u8(0x00); // Return code
-        request.put_slice(b"testdata");
+        let request = SomeIpPacketBuilder::request(req_service_id, req_method_id)
+            .client_id(req_client_id)
+            .session_id(req_session_id)
+            .payload(b"testdata")
+            .build();
 
         // Send to Service B's port but ask for Service A
         rpc_socket.send_to(&request, service_b_addr).await?;
@@ -527,17 +515,11 @@ fn unknown_service_error_uses_server_port_tcp() {
         let req_session_id = 0x0001u16;
 
         // Send request for WRONG service ID
-        let mut request = BytesMut::with_capacity(24);
-        request.put_u16(req_service_id); // WRONG Service ID
-        request.put_u16(req_method_id); // Method ID
-        request.put_u32(0x00000010); // Length
-        request.put_u16(req_client_id); // Client ID
-        request.put_u16(req_session_id); // Session ID
-        request.put_u8(0x01); // Protocol version
-        request.put_u8(0x01); // Interface version
-        request.put_u8(0x00); // Message type: REQUEST
-        request.put_u8(0x00); // Return code
-        request.put_slice(b"testdata");
+        let request = SomeIpPacketBuilder::request(req_service_id, req_method_id)
+            .client_id(req_client_id)
+            .session_id(req_session_id)
+            .payload(b"testdata")
+            .build();
 
         use tokio::io::AsyncWriteExt;
         tcp_stream.write_all(&request).await?;
