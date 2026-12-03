@@ -27,6 +27,27 @@ resource alive until the function under test releases it and checks
 synchronously on a current-thread runtime
 (`close_udp_rpc_sockets_releases_offered_port_before_returning`).
 
+TIMEOUT fails the job like MISSED. nextest's fail-fast waits for tests that
+are already running (`--max-fail 1:wait` is the default), so one test that a
+mutant hangs turns the mutant into TIMEOUT even if another test failed at
+once. Give every test that can wait on the mutated path an overall bound
+(e.g. bound a whole flood, not each send). A mutant that makes a task spin
+without awaiting anything (an async fn replaced by an immediately ready
+value inside a `select!` loop) blocks every runtime it runs on, turmoil
+included; it can only be excluded (`exclude_re` in `.cargo/mutants.toml`).
+
+Conditions that only decide whether to log are MISSED unless a test counts
+the events: install a `tracing_subscriber::Layer` that counts WARN events
+with `tracing::subscriber::set_default` inside a current-thread (e.g.
+`start_paused`) test, see
+`tcp::tests::stalled_peer_is_reported_once_and_dropped_without_waiting`.
+Constants written as `a * b` get `+`/`/` mutants that only change tuning;
+write powers of two as shifts (`1 << 20`), whose only mutant is 0.
+
+If `/tmp` is full (shared tmpfs), commit first and run with `--in-place`
+(as CI does); `CARGO_TARGET_DIR` points outside the worktree, so write the
+diff into a gitignored `mutants.out*/` directory.
+
 ## Stalled TCP peer (send backpressure)
 
 turmoil TCP streams have no send-buffer backpressure: `write_all` always
