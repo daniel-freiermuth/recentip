@@ -42,13 +42,13 @@ def extract_covers_from_file(file_path: Path) -> list[TestCoverage]:
     # Pattern to find test functions with optional doc comment and ignore attribute
     # Supports: #[test], #[test_log::test], #[tokio::test], etc.
     test_pattern = re.compile(
-        r'(?:///\s*\[([^\]]+)\][^\n]*\n\s*)?'  # Optional /// [feat_req_xxx] doc comment
+        r'(?:///\s*\[(?P<doc>[^\]]+)\][^\n]*\n\s*)?'  # Optional /// [feat_req_xxx] doc comment
         r'(?:'
-        r'#\[(?:test_log::test|tokio::test|test)\]\s*\n\s*#\[ignore(?:\s*=\s*"([^"]+)")?\]\s*\n|'  # test then ignore
-        r'#\[ignore(?:\s*=\s*"([^"]+)")?\]\s*\n\s*#\[(?:test_log::test|tokio::test|test)\]\s*\n|'  # ignore then test
+        r'#\[(?:test_log::test|tokio::test|test)\]\s*\n\s*(?P<ignore_a>#\[ignore(?:\s*=\s*"(?P<reason_a>[^"]+)")?\])\s*\n|'  # test then ignore
+        r'(?P<ignore_b>#\[ignore(?:\s*=\s*"(?P<reason_b>[^"]+)")?\])\s*\n\s*#\[(?:test_log::test|tokio::test|test)\]\s*\n|'  # ignore then test
         r'#\[(?:test_log::test|tokio::test|test)\]\s*\n'  # Just test
         r')'
-        r'\s*(?:async\s+)?fn\s+(\w+)\s*\(',
+        r'\s*(?:async\s+)?fn\s+(?P<name>\w+)\s*\(',
         re.MULTILINE
     )
     
@@ -64,10 +64,11 @@ def extract_covers_from_file(file_path: Path) -> list[TestCoverage]:
     # Find all test functions with their positions
     tests = []
     for match in test_pattern.finditer(content):
-        doc_comment = match.group(1)
-        # Ignore reason can be in group 2 (test-then-ignore) or group 3 (ignore-then-test)
-        ignore_reason = match.group(2) or match.group(3)
-        test_name = match.group(4)
+        doc_comment = match.group('doc')
+        # A test is ignored whenever an #[ignore] attribute matched, with or without a reason
+        is_ignored = match.group('ignore_a') is not None or match.group('ignore_b') is not None
+        ignore_reason = match.group('reason_a') or match.group('reason_b')
+        test_name = match.group('name')
         start_pos = match.end()
         line_number = content[:match.start()].count('\n') + 1
         
@@ -80,7 +81,7 @@ def extract_covers_from_file(file_path: Path) -> list[TestCoverage]:
             'name': test_name,
             'start': start_pos,
             'line': line_number,
-            'ignored': ignore_reason is not None,
+            'ignored': is_ignored,
             'ignore_reason': ignore_reason,
             'doc_reqs': doc_reqs,
         })
