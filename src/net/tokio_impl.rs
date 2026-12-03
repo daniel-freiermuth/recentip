@@ -168,9 +168,9 @@ impl TcpStream for tokio::net::TcpStream {
 }
 
 /// Unsent bytes a TCP socket may hold before it stops accepting writes
-/// (`TCP_NOTSENT_LOWAT`). Data in flight is not limited by this.
+/// (`TCP_NOTSENT_LOWAT`): 128 KiB. Data in flight is not limited by this.
 #[cfg(any(target_os = "android", target_os = "linux"))]
-const UNSENT_DATA_LIMIT: u32 = 128 * 1024;
+const UNSENT_DATA_LIMIT: u32 = 128 << 10;
 
 impl TcpListener for tokio::net::TcpListener {
     type Stream = tokio::net::TcpStream;

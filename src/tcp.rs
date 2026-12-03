@@ -630,13 +630,14 @@ const STALLED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECTION_QUEUE_SLOTS: usize = 32;
 
 /// Bytes of queued replies (which are never dropped) at which a server
-/// connection stops taking requests from its peer until its writer caught up.
+/// connection stops taking requests from its peer until its writer caught up:
+/// 1 MiB.
 ///
 /// A peer that pipelines requests without reading the replies could otherwise
 /// make the server queue replies without limit. Replies to requests that were
 /// already taken still arrive past this limit; those are bounded by the
 /// runtime's request channels.
-const REPLY_BACKLOG_LIMIT: u64 = 1024 * 1024;
+const REPLY_BACKLOG_LIMIT: u64 = 1 << 20;
 
 /// A message queued for a connection's writer task.
 struct Outgoing {
@@ -818,7 +819,7 @@ impl ConnectionSender {
             return;
         }
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
-        if dropped > 0 {
+        if dropped != 0 {
             tracing::warn!(
                 "TCP peer {} reads again, {} messages to it were dropped",
                 peer,
@@ -1440,22 +1441,25 @@ mod tests {
     }
 
     /// Send `FLOOD_MESSAGES` numbered notifications to a peer that does not
-    /// read. Every send must complete although the peer's buffers fill up.
+    /// read. The whole flood must complete within `NOT_BLOCKED` although the
+    /// peer's buffers fill up: once the peer counts as stalled, its messages
+    /// are dropped without waiting, so the stall costs the sender one
+    /// `STALLED_CONNECTION_TIMEOUT`, not one per message.
     /// Returns how many sends reported an error (a dropped message).
     async fn flood<Fut>(mut send: impl FnMut(Bytes) -> Fut) -> io::Result<u32>
     where
         Fut: Future<Output = io::Result<()>>,
     {
-        let mut failed = 0;
-        for seq in 0..FLOOD_MESSAGES {
-            if within("send to the stalled peer", send(flood_message(seq)))
-                .await?
-                .is_err()
-            {
-                failed += 1;
+        within("flood to the stalled peer", async {
+            let mut failed = 0;
+            for seq in 0..FLOOD_MESSAGES {
+                if send(flood_message(seq)).await.is_err() {
+                    failed += 1;
+                }
             }
-        }
-        Ok(failed)
+            failed
+        })
+        .await
     }
 
     /// Read messages from `stream` until a notification numbered
@@ -1801,6 +1805,77 @@ mod tests {
         let received = writer.await.map_err(io::Error::other)?;
         assert_eq!(received, (0..MESSAGES).collect::<Vec<_>>());
         Ok(())
+    }
+
+    /// Counts the WARN events emitted on the current thread while it is the
+    /// thread's default subscriber.
+    struct WarningCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Once a peer counts as stalled, its messages are dropped without
+    /// waiting. The stall is reported once when it starts and once when the
+    /// writer gets bytes out again, not once per dropped message: a dead peer
+    /// would otherwise flood the log.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_is_reported_once_and_dropped_without_waiting() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = WarningCounter(Arc::clone(&warnings));
+        let _log = tracing::subscriber::set_default(tracing_subscriber::registry().with(counter));
+        let warned = || warnings.load(Ordering::Relaxed);
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        let message = |seq: u8| Bytes::from(vec![seq]);
+        let (sender, mut outgoing) = connection_queue(1);
+        assert!(
+            sender.send(message(0), peer).await.is_ok(),
+            "connection closed"
+        );
+
+        // No byte gets written: the peer counts as stalled after the timeout...
+        let start = tokio::time::Instant::now();
+        let dropped = sender.send(message(1), peer).await;
+        assert!(
+            matches!(dropped, Err(SendFailure::Dropped)),
+            "message 1 not dropped"
+        );
+        assert!(start.elapsed() >= STALLED_CONNECTION_TIMEOUT);
+        assert_eq!(warned(), 1, "start of the stall not reported once");
+
+        // ...and from then on its messages are dropped at once.
+        let start = tokio::time::Instant::now();
+        let dropped = sender.send(message(2), peer).await;
+        assert!(
+            matches!(dropped, Err(SendFailure::Dropped)),
+            "message 2 not dropped"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO, "waited for a stalled peer");
+        assert_eq!(warned(), 1, "reported again while still stalled");
+
+        // The writer gets part of message 0 out: the peer reads again, and the
+        // next message waits for the writer to take message 0.
+        outgoing.progress.written.fetch_add(1, Ordering::Relaxed);
+        let (queued, taken) = tokio::join!(sender.send(message(3), peer), outgoing.recv());
+        assert!(
+            queued.is_ok(),
+            "message 3 not queued after the peer read again"
+        );
+        assert_eq!(warned(), 2, "end of the stall not reported once");
+        drop(sender);
+
+        let rest = [outgoing.recv().await, outgoing.recv().await];
+        assert_eq!(taken, Some(message(0)));
+        assert_eq!(rest, [Some(message(3)), None]);
     }
 
     /// A peer that reads steadily but far slower than the server sends
