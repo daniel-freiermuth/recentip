@@ -448,254 +448,6 @@ fn client_deregisters_with_stop_subscribe() {
 // 4. MULTIPLE EVENTGROUPS
 // ============================================================================
 
-#[test_log::test]
-fn no_duplicate_events_for_overlapping_eventgroups_tcp() {
-    let events_received_sub1 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let events_received_sub2 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let events_clone_sub1 = Arc::clone(&events_received_sub1);
-    let events_clone_sub2 = Arc::clone(&events_received_sub2);
-
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(30))
-        .build();
-
-    sim.host("server", || async {
-        let runtime = crate::helpers::start_turmoil_runtime("server").await;
-        let offering = runtime
-            .offer(PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(PUB_SUB_SERVICE_VERSION.0, PUB_SUB_SERVICE_VERSION.1)
-            .tcp()
-            .start()
-            .await
-            .unwrap();
-
-        // Wait for subscriptions
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-
-        // Send event on both eventgroups - server should de-duplicate at wire level
-        let eventgroup1 = EventgroupId::new(0x0001).unwrap();
-        let eventgroup2 = EventgroupId::new(0x0002).unwrap();
-        let event_id = EventId::new(0x8001).unwrap();
-        let event_handle = offering
-            .event(event_id)
-            .eventgroup(eventgroup1)
-            .eventgroup(eventgroup2)
-            .create()
-            .await
-            .unwrap();
-        event_handle.notify(b"shared_event").await.unwrap();
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        Ok(())
-    });
-
-    sim.client("client", async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let runtime = crate::helpers::start_turmoil_runtime("client").await;
-        let proxy = crate::helpers::discover(runtime.find(PUB_SUB_SERVICE_ID)).await;
-
-        // Subscribe to two eventgroups that share an event
-        let eventgroup1 = EventgroupId::new(0x0001).unwrap();
-        let eventgroup2 = EventgroupId::new(0x0002).unwrap();
-
-        let mut sub1 = proxy.subscribe(eventgroup1).await.unwrap();
-        let mut sub2 = proxy.subscribe(eventgroup2).await.unwrap();
-
-        // Collect events from sub1
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(100), sub1.next()).await {
-                Ok(Some(event)) => events_clone_sub1
-                    .lock()
-                    .unwrap()
-                    .push(event.payload.to_vec()),
-                Ok(None) => break,
-                Err(_) => continue,
-            }
-        }
-        // Collect events from sub2
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(100), sub2.next()).await {
-                Ok(Some(event)) => events_clone_sub2
-                    .lock()
-                    .unwrap()
-                    .push(event.payload.to_vec()),
-                Ok(None) => break,
-                Err(_) => continue,
-            }
-        }
-        Ok(())
-    });
-
-    sim.run().unwrap();
-
-    let events_sub1 = events_received_sub1.lock().unwrap();
-    let events_sub2 = events_received_sub2.lock().unwrap();
-
-    // Each subscription handle should receive the event exactly once
-    // (the server sends one packet, but the client delivers to both handles)
-    let count_sub1 = events_sub1
-        .iter()
-        .filter(|e| e.as_slice() == b"shared_event")
-        .count();
-    let count_sub2 = events_sub2
-        .iter()
-        .filter(|e| e.as_slice() == b"shared_event")
-        .count();
-
-    assert_eq!(
-        count_sub1, 1,
-        "Subscription 1 should receive event exactly once, got {}",
-        count_sub1
-    );
-    assert_eq!(
-        count_sub2, 1,
-        "Subscription 2 should receive event exactly once, got {}",
-        count_sub2
-    );
-}
-
-#[test_log::test]
-fn no_delivery_to_wrong_eg_tcp() {
-    let events_received_sub1 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let events_received_sub2 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let events_received_sub3 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let events_clone_sub1 = Arc::clone(&events_received_sub1);
-    let events_clone_sub2 = Arc::clone(&events_received_sub2);
-    let events_clone_sub3 = Arc::clone(&events_received_sub3);
-
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(30))
-        .build();
-
-    sim.host("server", || async {
-        let runtime = crate::helpers::start_turmoil_runtime("server").await;
-        let offering = runtime
-            .offer(PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(PUB_SUB_SERVICE_VERSION.0, PUB_SUB_SERVICE_VERSION.1)
-            .tcp()
-            .start()
-            .await
-            .unwrap();
-
-        // Wait for subscriptions
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-
-        // Send different events to different eventgroups
-        let eventgroup1 = EventgroupId::new(0x0001).unwrap();
-        let eventgroup2 = EventgroupId::new(0x0002).unwrap();
-        let eventgroup3 = EventgroupId::new(0x0003).unwrap();
-
-        // Event 0x8001 is shared between eventgroup1 and eventgroup2
-        let event1_handle = offering
-            .event(EventId::new(0x8001).unwrap())
-            .eventgroup(eventgroup1)
-            .eventgroup(eventgroup2)
-            .create()
-            .await
-            .unwrap();
-        event1_handle.notify(b"event_eg1_and_eg2").await.unwrap();
-
-        // Event 0x8002 is only in eventgroup3
-        let event2_handle = offering
-            .event(EventId::new(0x8002).unwrap())
-            .eventgroup(eventgroup3)
-            .create()
-            .await
-            .unwrap();
-        event2_handle.notify(b"event_eg3_only").await.unwrap();
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        Ok(())
-    });
-
-    sim.client("client", async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let runtime = crate::helpers::start_turmoil_runtime("client").await;
-        let proxy = crate::helpers::discover(runtime.find(PUB_SUB_SERVICE_ID)).await;
-
-        // Subscribe to two eventgroups that share an event
-        let eventgroup1 = EventgroupId::new(0x0001).unwrap();
-        let eventgroup2 = EventgroupId::new(0x0002).unwrap();
-        let eventgroup3 = EventgroupId::new(0x0003).unwrap();
-
-        let mut sub1 = proxy.subscribe(eventgroup1).await.unwrap();
-        let mut sub2 = proxy.subscribe(eventgroup2).await.unwrap();
-        let mut sub3 = proxy.subscribe(eventgroup3).await.unwrap();
-
-        // Collect events from sub1
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(100), sub1.next()).await {
-                Ok(Some(event)) => events_clone_sub1
-                    .lock()
-                    .unwrap()
-                    .push(event.payload.to_vec()),
-                Ok(None) => break,
-                Err(_) => continue,
-            }
-        }
-        // Collect events from sub2
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(100), sub2.next()).await {
-                Ok(Some(event)) => events_clone_sub2
-                    .lock()
-                    .unwrap()
-                    .push(event.payload.to_vec()),
-                Ok(None) => break,
-                Err(_) => continue,
-            }
-        }
-        // Collect events from sub3
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(100), sub3.next()).await {
-                Ok(Some(event)) => events_clone_sub3
-                    .lock()
-                    .unwrap()
-                    .push(event.payload.to_vec()),
-                Ok(None) => break,
-                Err(_) => continue,
-            }
-        }
-        Ok(())
-    });
-
-    sim.run().unwrap();
-
-    let events_sub1 = events_received_sub1.lock().unwrap();
-    let events_sub2 = events_received_sub2.lock().unwrap();
-    let events_sub3 = events_received_sub3.lock().unwrap();
-
-    // Sub1 should receive exactly 1 event from eventgroups 1&2
-    assert_eq!(events_sub1.len(), 1, "Sub1 should receive exactly 1 event");
-    assert_eq!(
-        events_sub1[0].as_slice(),
-        b"event_eg1_and_eg2",
-        "Sub1 should receive event from eg1&2, not eg3"
-    );
-
-    // Sub2 should receive exactly 1 event from eventgroups 1&2
-    assert_eq!(events_sub2.len(), 1, "Sub2 should receive exactly 1 event");
-    assert_eq!(
-        events_sub2[0].as_slice(),
-        b"event_eg1_and_eg2",
-        "Sub2 should receive event from eg1&2, not eg3"
-    );
-
-    // Sub3 should receive exactly 1 event from eventgroup 3 only
-    assert_eq!(events_sub3.len(), 1, "Sub3 should receive exactly 1 event");
-    assert_eq!(
-        events_sub3[0].as_slice(),
-        b"event_eg3_only",
-        "Sub3 should receive event from eg3, not eg1&2"
-    );
-}
-
 /// API test: Client receives events on all subscription handles for overlapping eventgroups.
 ///
 /// **Background**: The server correctly de-duplicates by subscriber endpoint (only one
@@ -709,6 +461,16 @@ fn no_delivery_to_wrong_eg_tcp() {
 /// - Total delivery = one per handle (expected due to wire format limitation)
 #[test_log::test]
 fn no_duplicate_events_for_overlapping_eventgroups() {
+    no_duplicate_events_for_overlapping_eventgroups_over(Transport::Udp);
+}
+
+/// TCP variant of [`no_duplicate_events_for_overlapping_eventgroups`].
+#[test_log::test]
+fn no_duplicate_events_for_overlapping_eventgroups_tcp() {
+    no_duplicate_events_for_overlapping_eventgroups_over(Transport::Tcp);
+}
+
+fn no_duplicate_events_for_overlapping_eventgroups_over(transport: Transport) {
     let events_received_sub1 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let events_received_sub2 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let events_clone_sub1 = Arc::clone(&events_received_sub1);
@@ -718,15 +480,18 @@ fn no_duplicate_events_for_overlapping_eventgroups() {
         .simulation_duration(Duration::from_secs(30))
         .build();
 
-    sim.host("server", || async {
+    sim.host("server", move || async move {
         let runtime = crate::helpers::start_turmoil_runtime("server").await;
-        let offering = runtime
+        let offer = runtime
             .offer(PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(PUB_SUB_SERVICE_VERSION.0, PUB_SUB_SERVICE_VERSION.1)
-            .udp()
-            .start()
-            .await
-            .unwrap();
+            .version(PUB_SUB_SERVICE_VERSION.0, PUB_SUB_SERVICE_VERSION.1);
+        let offering = match transport {
+            Transport::Udp => offer.udp(),
+            Transport::Tcp => offer.tcp(),
+        }
+        .start()
+        .await
+        .unwrap();
 
         // Wait for subscriptions
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -820,6 +585,16 @@ fn no_duplicate_events_for_overlapping_eventgroups() {
 
 #[test_log::test]
 fn no_delivery_to_wrong_eg() {
+    no_delivery_to_wrong_eg_over(Transport::Udp);
+}
+
+/// TCP variant of [`no_delivery_to_wrong_eg`].
+#[test_log::test]
+fn no_delivery_to_wrong_eg_tcp() {
+    no_delivery_to_wrong_eg_over(Transport::Tcp);
+}
+
+fn no_delivery_to_wrong_eg_over(transport: Transport) {
     let events_received_sub1 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let events_received_sub2 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let events_received_sub3 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
@@ -831,15 +606,18 @@ fn no_delivery_to_wrong_eg() {
         .simulation_duration(Duration::from_secs(30))
         .build();
 
-    sim.host("server", || async {
+    sim.host("server", move || async move {
         let runtime = crate::helpers::start_turmoil_runtime("server").await;
-        let offering = runtime
+        let offer = runtime
             .offer(PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(PUB_SUB_SERVICE_VERSION.0, PUB_SUB_SERVICE_VERSION.1)
-            .udp()
-            .start()
-            .await
-            .unwrap();
+            .version(PUB_SUB_SERVICE_VERSION.0, PUB_SUB_SERVICE_VERSION.1);
+        let offering = match transport {
+            Transport::Udp => offer.udp(),
+            Transport::Tcp => offer.tcp(),
+        }
+        .start()
+        .await
+        .unwrap();
 
         // Wait for subscriptions
         tokio::time::sleep(Duration::from_millis(1500)).await;
