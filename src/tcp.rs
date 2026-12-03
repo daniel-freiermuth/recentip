@@ -1863,9 +1863,16 @@ mod tests {
         assert_eq!(warned(), 1, "reported again while still stalled");
 
         // The writer gets part of message 0 out: the peer reads again, and the
-        // next message waits for the writer to take message 0.
+        // next message waits for the writer to take message 0. Every read from
+        // the queue is bounded: a message that never reaches it must fail the
+        // test, not park it forever.
+        async fn take(
+            outgoing: &mut ConnectionReceiver,
+        ) -> Result<Option<Bytes>, tokio::time::error::Elapsed> {
+            tokio::time::timeout(Duration::from_secs(5), outgoing.recv()).await
+        }
         outgoing.progress.written.fetch_add(1, Ordering::Relaxed);
-        let (queued, taken) = tokio::join!(sender.send(message(3), peer), outgoing.recv());
+        let (queued, taken) = tokio::join!(sender.send(message(3), peer), take(&mut outgoing));
         assert!(
             queued.is_ok(),
             "message 3 not queued after the peer read again"
@@ -1873,9 +1880,9 @@ mod tests {
         assert_eq!(warned(), 2, "end of the stall not reported once");
         drop(sender);
 
-        let rest = [outgoing.recv().await, outgoing.recv().await];
-        assert_eq!(taken, Some(message(0)));
-        assert_eq!(rest, [Some(message(3)), None]);
+        let rest = [take(&mut outgoing).await, take(&mut outgoing).await];
+        assert_eq!(taken, Ok(Some(message(0))));
+        assert_eq!(rest, [Ok(Some(message(3))), Ok(None)]);
     }
 
     /// A peer that reads steadily but far slower than the server sends
