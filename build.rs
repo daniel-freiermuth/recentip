@@ -246,6 +246,39 @@ struct TestCoverage {
     test_name: String,
     file_path: String,
     line_number: u32,
+    #[serde(default)]
+    is_ignored: bool,
+}
+
+/// Requirement -> test mapping restricted to tests that actually run.
+///
+/// An `#[ignore]`d test verifies nothing, so it must not mark a requirement as
+/// covered. A test name is treated as ignored only if no non-ignored test shares it.
+fn active_requirements_to_tests(coverage: &Coverage) -> HashMap<String, Vec<String>> {
+    let active_names: std::collections::HashSet<&str> = coverage
+        .tests
+        .iter()
+        .filter(|t| !t.is_ignored)
+        .map(|t| t.test_name.as_str())
+        .collect();
+    let ignored_names: std::collections::HashSet<&str> = coverage
+        .tests
+        .iter()
+        .filter(|t| t.is_ignored && !active_names.contains(t.test_name.as_str()))
+        .map(|t| t.test_name.as_str())
+        .collect();
+    coverage
+        .requirements_to_tests
+        .iter()
+        .filter_map(|(req_id, tests)| {
+            let active: Vec<String> = tests
+                .iter()
+                .filter(|name| !ignored_names.contains(name.as_str()))
+                .cloned()
+                .collect();
+            (!active.is_empty()).then(|| (req_id.clone(), active))
+        })
+        .collect()
 }
 
 fn generate_compliance_doc(
@@ -254,6 +287,8 @@ fn generate_compliance_doc(
     git_commit: &str,
 ) -> String {
     let mut out = String::new();
+    // Only tests that actually run count as coverage
+    let requirements_to_tests = active_requirements_to_tests(coverage);
 
     // Header
     out.push_str("# Specification Compliance\n\n");
@@ -289,14 +324,12 @@ fn generate_compliance_doc(
     let info_count = total_reqs - testable_count;
 
     // Covered = requirement IDs that exist AND have tests
-    let covered_testable = coverage
-        .requirements_to_tests
+    let covered_testable = requirements_to_tests
         .keys()
         .filter(|id| testable_req_ids.contains(id.as_str()))
         .count();
     // Info items that also have tests
-    let covered_info = coverage
-        .requirements_to_tests
+    let covered_info = requirements_to_tests
         .keys()
         .filter(|id| all_req_ids.contains(id.as_str()) && !testable_req_ids.contains(id.as_str()))
         .count();
@@ -339,7 +372,7 @@ fn generate_compliance_doc(
         let testable: Vec<_> = reqs.iter().filter(|r| r.reqtype == "Requirement").collect();
         let covered_count = testable
             .iter()
-            .filter(|r| coverage.requirements_to_tests.contains_key(&r.id))
+            .filter(|r| requirements_to_tests.contains_key(&r.id))
             .count();
         let pct = if testable.is_empty() {
             0.0
@@ -369,8 +402,7 @@ fn generate_compliance_doc(
     all_reqs.sort_by(|a, b| a.id.cmp(&b.id));
 
     for req in &all_reqs {
-        let test_count = coverage
-            .requirements_to_tests
+        let test_count = requirements_to_tests
             .get(&req.id)
             .map_or(0, std::vec::Vec::len);
 
@@ -415,7 +447,7 @@ fn generate_compliance_doc(
         // Include any requirement (Requirement or Information) that has tests
         let covered_reqs: Vec<_> = reqs
             .iter()
-            .filter(|r| coverage.requirements_to_tests.contains_key(&r.id))
+            .filter(|r| requirements_to_tests.contains_key(&r.id))
             .collect();
 
         if covered_reqs.is_empty() {
@@ -454,7 +486,7 @@ fn generate_compliance_doc(
                 out.push_str(&format!("> {safe_text}\n\n"));
                 out.push_str("**Tests:**\n\n");
 
-                if let Some(test_names) = coverage.requirements_to_tests.get(&req.id) {
+                if let Some(test_names) = requirements_to_tests.get(&req.id) {
                     for test_name in test_names {
                         if let Some(test) = test_lookup.get(test_name.as_str()) {
                             // Link to GitHub repository at specific commit
@@ -479,9 +511,7 @@ fn generate_compliance_doc(
     for (source, reqs) in &by_source {
         let uncovered: Vec<_> = reqs
             .iter()
-            .filter(|r| {
-                r.reqtype == "Requirement" && !coverage.requirements_to_tests.contains_key(&r.id)
-            })
+            .filter(|r| r.reqtype == "Requirement" && !requirements_to_tests.contains_key(&r.id))
             .collect();
 
         if uncovered.is_empty() {
