@@ -10,10 +10,8 @@ use tokio::sync::oneshot;
 use crate::config::{TransportPolicy, TransportSelection};
 use crate::error::{Error, Result};
 use crate::handles::runtime::RuntimeInner;
-use crate::runtime::{Command, TeardownCommand};
-use crate::{
-    EventgroupId, InstanceId, MajorVersion, MethodId, OfferedEndpoints, Response, ServiceId,
-};
+use crate::runtime::Command;
+use crate::{EventgroupId, InstanceId, MethodId, OfferedEndpoints, Response, ServiceId};
 
 use super::SubscriptionBuilder;
 
@@ -50,11 +48,6 @@ use super::SubscriptionBuilder;
 /// # Ok(())
 /// # }
 /// ```
-///
-/// # Lifecycle
-///
-/// When dropped, sends `StopFind` to the runtime (for proxies created via discovery).
-/// This allows the runtime to stop listening for offers of this service.
 pub struct OfferedService {
     inner: Arc<RuntimeInner>,
     service_id: ServiceId,
@@ -64,9 +57,6 @@ pub struct OfferedService {
     remote_sd_endpoint: SocketAddrV4,
     /// Transport policy for this proxy (copied from global at creation, overridable).
     transport_policy: TransportPolicy,
-    /// Original find criteria - used for `StopFind` on drop
-    /// If None, this proxy was created without discovery (static deployment)
-    find_criteria: Option<(InstanceId, MajorVersion)>,
 }
 
 impl Clone for OfferedService {
@@ -76,7 +66,6 @@ impl Clone for OfferedService {
             service_id: self.service_id,
             instance_id: self.instance_id,
             major_version: self.major_version,
-            find_criteria: self.find_criteria,
             remote_endpoints: self.remote_endpoints.clone(),
             remote_sd_endpoint: self.remote_sd_endpoint,
             transport_policy: self.transport_policy.clone(),
@@ -154,7 +143,6 @@ impl OfferedService {
             service_id,
             instance_id,
             major_version,
-            None, // No find_criteria for static deployments
             offered_endpoints,
             sd_endpoint,
         )
@@ -187,16 +175,11 @@ impl OfferedService {
     }
 
     /// Internal constructor used by the find operation.
-    ///
-    /// # Parameters
-    /// - `find_criteria`: Original (`instance_id`, `major_version`) used in the find request.
-    ///   Used for `StopFind` on drop. Pass `None` for static deployments.
     pub(crate) fn from_inner(
         inner: Arc<RuntimeInner>,
         service_id: ServiceId,
         instance_id: InstanceId,
         major_version: u8,
-        find_criteria: Option<(InstanceId, MajorVersion)>,
         offered_endpoints: OfferedEndpoints,
         sd_endpoint: SocketAddrV4,
     ) -> Self {
@@ -206,7 +189,6 @@ impl OfferedService {
             service_id,
             instance_id,
             major_version,
-            find_criteria,
             remote_endpoints: offered_endpoints,
             remote_sd_endpoint: sd_endpoint,
             transport_policy,
@@ -382,24 +364,5 @@ impl OfferedService {
             .discovered
             .get(&key)
             .is_some_and(|svc| svc.is_alive())
-    }
-}
-
-impl Drop for OfferedService {
-    fn drop(&mut self) {
-        // Only send StopFind if this proxy was created via discovery
-        // (static deployments don't have find_criteria)
-        let Some((original_instance, original_version)) = self.find_criteria else {
-            return;
-        };
-
-        // Use the original find criteria to match the key in find_requests.
-        // This is critical: the Find command was registered with potentially wildcard
-        // instance/version, so StopFind must use the same key.
-        self.inner.send_teardown(TeardownCommand::StopFind {
-            service_id: self.service_id,
-            instance_id: original_instance,
-            major_version: original_version,
-        });
     }
 }

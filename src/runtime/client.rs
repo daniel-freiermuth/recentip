@@ -444,19 +444,6 @@ pub fn handle_find(
     }
 }
 
-/// Handle `Command::StopFind`
-pub fn handle_stop_find(
-    service_id: crate::ServiceId,
-    instance_id: crate::InstanceId,
-    major_version: crate::MajorVersion,
-    state: &mut RuntimeState,
-) {
-    let key = ServiceKey::new(service_id, instance_id, major_version.value());
-    state.find_requests.remove(&key);
-    // TODO: here we probably should only remove our interest. There might be another find
-    //       but if we're the last one, we need to do the cleanup
-}
-
 /// Handle `Command::Call`
 pub fn handle_call(
     service_id: crate::ServiceId,

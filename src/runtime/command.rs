@@ -29,7 +29,7 @@
 //!
 //! Handle `Drop` impls cannot await, so they cannot wait for capacity on the
 //! bounded command channel (which `notify()` and RPC calls may keep full).
-//! [`TeardownCommand`]s (`StopFind`, `StopOffer`, `Unsubscribe`) therefore
+//! [`TeardownCommand`]s (`StopOffer`, `Unsubscribe`) therefore
 //! travel on a separate unbounded channel. Its size is bounded in practice by
 //! the number of live handles, since each handle emits its teardown once.
 //!
@@ -173,12 +173,6 @@ pub enum Command {
 /// its teardown while the runtime is alive (see module docs).
 #[derive(Debug, Clone, Copy)]
 pub enum TeardownCommand {
-    /// Stop finding a service
-    StopFind {
-        service_id: ServiceId,
-        instance_id: InstanceId,
-        major_version: MajorVersion,
-    },
     /// Stop offering a service
     StopOffer {
         service_id: ServiceId,

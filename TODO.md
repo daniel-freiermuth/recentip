@@ -123,6 +123,7 @@ Items not yet scheduled:
 - Stall-detection granularity: `TcpStream::limit_unsent_data` (`TCP_NOTSENT_LOWAT` 128 KiB) only exists on Linux/Android; on QNX and other targets a slow but steady TCP reader is detected by the kernel's own send-buffer wakeup step and can be counted as stalled while reading. Check what QNX io-sock offers (and whether `SO_SNDBUF` limits would be acceptable there); the 64 KiB/s bound on Linux is also a fixed choice
 - The library has no call timeout: a TCP response never sent by a server (or a UDP response lost) leaves `proxy.call()` waiting forever. TCP requests that cannot be sent now fail their call (`client::fail_unsent_call`); UDP send failures still only log
 - After a TCP connection to a subscriber closes (reboot-triggered close, peer FIN/RST), nothing re-establishes the subscription: the client does not resubscribe, and the server accepts offer-triggered renewals for the old endpoint without checking that a TCP connection exists (`src/runtime/sd.rs` renew path), so the subscription never expires, never gets an event again, and every notify logs `No TCP connection for peer` (`src/tcp.rs`) at warn level. Spec path: NACK such a Subscribe, client restarts the TCP connection on NACK (feat_req_someipsd_869)
+- Two concurrent `find()` calls with the same criteria: `handle_find` (`src/runtime/client.rs`) inserts into `find_requests` keyed by the search key, so the second insert drops the first request's `notify` sender and the first `find()` returns `NotAvailable`. Keep a list of waiters per key and notify all of them
 
 ---
 
