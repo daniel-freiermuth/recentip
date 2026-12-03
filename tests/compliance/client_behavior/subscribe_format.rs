@@ -158,13 +158,12 @@ fn subscribe_format_udp_only_cyclic_offers() {
             .unwrap();
 
         // Discover and subscribe
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered");
 
@@ -322,13 +321,12 @@ fn subscribe_format_tcp_only_cyclic_offers() {
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered via TCP");
 
@@ -466,13 +464,12 @@ fn subscribe_format_dual_stack_client_prefers_udp() {
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let _subscription =
@@ -622,13 +619,12 @@ fn subscribe_format_dual_stack_client_prefers_tcp() {
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let _subscription =
@@ -769,13 +765,12 @@ fn subscribe_format_client_adapts_to_available_transport() {
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Verify the proxy detected UDP transport despite TCP preference
         assert_eq!(
@@ -1081,13 +1076,12 @@ fn subscribe_reuses_endpoint_port_after_resubscribe() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered");
 
@@ -1431,13 +1425,12 @@ fn subscribe_tcp_reuses_endpoint_port_after_resubscribe() {
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] TCP service discovered");
 

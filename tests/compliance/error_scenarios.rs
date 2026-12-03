@@ -76,11 +76,7 @@ fn no_error_response_for_events() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -149,11 +145,7 @@ fn no_error_response_for_fire_and_forget() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         // Send fire&forget - no response expected
         proxy
@@ -279,11 +271,7 @@ fn server_returns_various_error_codes() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         // First call - expect MalformedMessage
         let result1 = tokio::time::timeout(
@@ -403,10 +391,7 @@ fn service_specific_error_code_reaches_client() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = tokio::time::timeout(Duration::from_secs(5), runtime.find(TEST_SERVICE_ID))
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let response = tokio::time::timeout(
             Duration::from_secs(5),

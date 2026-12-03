@@ -278,13 +278,12 @@ fn large_udp_messages_use_tp() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Send a large message (2000 bytes payload - larger than 1400 byte limit)
         let large_payload = vec![0xABu8; 2000];

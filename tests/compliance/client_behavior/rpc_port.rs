@@ -350,13 +350,12 @@ fn tcp_connection_established_before_subscribe_767() {
             .await
             .unwrap();
 
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered (should be TCP-only)");
 

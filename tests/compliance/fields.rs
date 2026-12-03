@@ -95,11 +95,7 @@ fn field_getter_empty_request_payload() {
 
             let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-            let proxy = runtime.find(TEST_SERVICE_ID);
-            let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+            let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
             // Call getter with empty payload
             let getter_method = MethodId::new(0x0001).unwrap();
@@ -183,11 +179,7 @@ fn field_getter_returns_current_value() {
 
             let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-            let proxy = runtime.find(TEST_SERVICE_ID);
-            let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+            let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
             let response = proxy
                 .call(MethodId::new(0x0001).unwrap(), b"")
@@ -298,11 +290,7 @@ fn field_setter_sends_value_in_request() {
 
             let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-            let proxy = runtime.find(TEST_SERVICE_ID);
-            let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+            let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
             // Set field to new value
             let setter_method = MethodId::new(0x0002).unwrap();
@@ -384,11 +372,7 @@ fn field_setter_gets_response() {
 
             let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-            let proxy = runtime.find(TEST_SERVICE_ID);
-            let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+            let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
             // Call setter
             let setter_method = MethodId::new(0x0002).unwrap();
@@ -485,11 +469,7 @@ fn field_notifier_sends_updated_value() {
 
             let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-            let proxy = runtime.find(TEST_SERVICE_ID);
-            let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+            let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
             // Subscribe to field notifications
             let eventgroup_id = EventgroupId::new(0x01).unwrap();
@@ -644,11 +624,7 @@ fn field_combines_getter_setter_notifier() {
 
             let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-            let proxy = runtime.find(TEST_SERVICE_ID);
-            let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+            let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
             // Subscribe to get notifier updates
             let eventgroup_id = EventgroupId::new(0x01).unwrap();
@@ -764,11 +740,7 @@ fn field_setter_can_reject_invalid_value() {
 
             let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-            let proxy = runtime.find(TEST_SERVICE_ID);
-            let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+            let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
             // Try to set invalid value (> 100)
             let setter_method = MethodId::new(0x0002).unwrap();

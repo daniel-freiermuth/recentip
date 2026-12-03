@@ -179,14 +179,12 @@ fn rpc_request_has_protocol_version_0x01() {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
@@ -369,14 +367,12 @@ fn rpc_request_has_interface_version_at_offset_13() {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
-        let proxy = runtime
-            .find(TEST_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
@@ -826,16 +822,13 @@ fn call_to_major_version_2_service_succeeds() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = tokio::time::timeout(
-            Duration::from_secs(5),
+        let proxy = crate::helpers::discover(
             runtime
                 .find(TEST_SERVICE_ID)
                 .instance(InstanceId::Id(0x0001))
                 .major_version(2),
         )
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+        .await;
 
         let response = tokio::time::timeout(
             Duration::from_secs(3),
@@ -894,16 +887,13 @@ fn fire_and_forget_to_major_version_2_service_is_delivered() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = tokio::time::timeout(
-            Duration::from_secs(5),
+        let proxy = crate::helpers::discover(
             runtime
                 .find(TEST_SERVICE_ID)
                 .instance(InstanceId::Id(0x0001))
                 .major_version(2),
         )
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+        .await;
 
         proxy
             .fire_and_forget(MethodId::new(0x0001).unwrap(), b"fnf")
@@ -981,16 +971,13 @@ fn rpc_request_interface_version_matches_discovered_major_version() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = tokio::time::timeout(
-            Duration::from_secs(5),
+        let proxy = crate::helpers::discover(
             runtime
                 .find(TEST_SERVICE_ID)
                 .instance(InstanceId::Id(0x0001))
                 .major_version(MAJOR),
         )
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+        .await;
 
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -1060,16 +1047,13 @@ fn calls_reach_matching_major_version_side_by_side() {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         for (major, expected) in [(1u8, b"v1"), (2u8, b"v2")] {
-            let proxy = tokio::time::timeout(
-                Duration::from_secs(5),
+            let proxy = crate::helpers::discover(
                 runtime
                     .find(TEST_SERVICE_ID)
                     .instance(InstanceId::Id(0x0001))
                     .major_version(major),
             )
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+            .await;
 
             let response = tokio::time::timeout(
                 Duration::from_secs(3),

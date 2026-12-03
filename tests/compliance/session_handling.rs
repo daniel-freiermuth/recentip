@@ -81,11 +81,7 @@ fn multiple_calls_incrementing_session() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -156,11 +152,7 @@ fn first_call_session_id() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -228,11 +220,7 @@ fn concurrent_calls_unique_sessions() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -311,11 +299,7 @@ fn error_response_preserves_request_id() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -394,11 +378,7 @@ fn session_increments_across_methods() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         // Call different methods
         let method1 = MethodId::new(0x0001).unwrap();
@@ -477,11 +457,7 @@ fn client_id_consistent_across_calls() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -593,11 +569,7 @@ fn out_of_order_response_matching() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -703,11 +675,7 @@ fn events_use_session_handling() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         // Subscribe to eventgroup
         let eventgroup = EventgroupId::new(0x0001).unwrap();
@@ -790,11 +758,7 @@ fn parallel_requests_have_unique_request_ids() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -880,11 +844,7 @@ fn request_id_reusable_after_response() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -985,11 +945,7 @@ fn session_id_wraps_to_0001_not_0000() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -1103,11 +1059,7 @@ fn request_response_uses_session_handling() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -1187,11 +1139,7 @@ fn fire_and_forget_uses_session_handling() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0010).unwrap();
 
@@ -1253,11 +1201,7 @@ fn server_copies_request_id_to_response() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 
@@ -1325,11 +1269,7 @@ fn request_id_differentiates_parallel_calls() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let method = MethodId::new(0x0001).unwrap();
 

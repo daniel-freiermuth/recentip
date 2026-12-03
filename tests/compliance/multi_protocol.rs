@@ -842,10 +842,7 @@ fn udp_client_calls_tcp_server() {
             .instance(InstanceId::Id(0x0001));
         eprintln!("[client] Waiting for TCP service discovery...");
 
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(proxy).await;
 
         eprintln!("[client] TCP service discovered, making call...");
 
@@ -941,10 +938,7 @@ fn tcp_client_calls_tcp_server() {
             .instance(InstanceId::Id(0x0001));
         eprintln!("[client] Waiting for TCP service discovery...");
 
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(proxy).await;
 
         eprintln!("[client] TCP service discovered, making call...");
 
@@ -1046,13 +1040,12 @@ fn client_prefers_udp_but_connects_to_tcp_only_service() {
         eprintln!("[client] Runtime started with preferred_transport=UDP");
 
         // Find and call the TCP-only service
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!(
             "[client] Service discovered at {:?} via {:?}",
@@ -1157,13 +1150,12 @@ fn client_prefers_tcp_but_connects_to_udp_only_service() {
         eprintln!("[client] Runtime started with preferred_transport=TCP");
 
         // Find and call the UDP-only service
-        let proxy = runtime
-            .find(UDP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(UDP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         assert_eq!(
             proxy.transport().unwrap(),
@@ -1291,13 +1283,12 @@ fn client_prefers_udp_subscribes_to_udp_only_service_pubsub() {
         eprintln!("[client] Runtime started with preferred_transport=UDP");
 
         // Find and subscribe to UDP service
-        let proxy = runtime
-            .find(UDP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(UDP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered, subscribing...");
 
@@ -1436,13 +1427,12 @@ fn client_prefers_tcp_subscribes_to_udp_only_service_pubsub() {
         eprintln!("[client] Runtime started with preferred_transport=TCP");
 
         // Find and subscribe to UDP-only service
-        let proxy = runtime
-            .find(UDP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(UDP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered (should be UDP endpoint despite TCP preference)");
         assert_eq!(
@@ -1582,13 +1572,12 @@ fn client_prefers_udp_subscribes_to_tcp_only_service_pubsub() {
         eprintln!("[client] Runtime started with preferred_transport=UDP");
 
         // Find and subscribe to TCP-only service
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered (should be TCP endpoint despite UDP preference)");
 
@@ -1720,13 +1709,12 @@ fn preferred_transport_respected_when_both_available() {
 
         eprintln!("[tcp_client] Runtime started with preferred_transport=TCP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Verify preferred transport is used
         assert_eq!(
@@ -1769,13 +1757,12 @@ fn preferred_transport_respected_when_both_available() {
 
         eprintln!("[udp_client] Runtime started with preferred_transport=UDP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         // Verify preferred transport is used
         assert_eq!(
@@ -1935,13 +1922,12 @@ fn preferred_transport_respected_for_pubsub_when_both_available() {
 
         eprintln!("[tcp_client] Runtime started with preferred_transport=TCP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -1976,13 +1962,12 @@ fn preferred_transport_respected_for_pubsub_when_both_available() {
 
         eprintln!("[udp_client] Runtime started with preferred_transport=UDP");
 
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -2081,13 +2066,12 @@ fn handle_call_ignores_preferred_transport_for_dual_stack() {
         eprintln!("[client] Runtime with preferred_transport=UDP");
 
         // Discover the dual-stack service
-        let proxy = runtime
-            .find(TCP_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(TCP_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         eprintln!("[client] Service discovered, making call...");
 

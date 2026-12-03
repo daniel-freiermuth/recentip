@@ -57,6 +57,52 @@ pub(crate) async fn start_turmoil_runtime(
     turmoil_builder(host).start_turmoil().await.unwrap()
 }
 
+/// Await a service discovery (e.g. `runtime.find(ID)`) with a 5 second timeout.
+///
+/// Not an `async fn`: `#[track_caller]` only sees the caller in the synchronous
+/// part, so the call site is captured there and put into the panic message.
+///
+/// # Panics
+/// The returned future panics, naming the caller's location, if discovery
+/// times out or the service is not available.
+#[track_caller]
+pub(crate) fn discover<F>(find: F) -> impl Future<Output = recentip::OfferedService>
+where
+    F: IntoFuture<Output = recentip::Result<recentip::OfferedService>>,
+{
+    let caller = std::panic::Location::caller();
+    async move {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), find).await {
+            Err(elapsed) => panic!("Discovery timeout at {caller}: {elapsed:?}"),
+            Ok(Err(e)) => panic!("Service available at {caller}: {e:?}"),
+            Ok(Ok(proxy)) => proxy,
+        }
+    }
+}
+
+/// With several discoveries in one test, the panic message must point at the
+/// `discover` call that failed, not at this helper.
+#[test]
+fn discover_failure_reports_caller_location() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let expected = format!("{}:{}", file!(), line!() + 1);
+    let fut = discover(std::future::ready(Err(recentip::Error::ServiceUnavailable)));
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(fut)))
+    else {
+        panic!("discover must panic when the service is unavailable");
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .map_or("<non-string panic payload>", String::as_str);
+    assert!(
+        message.contains(&expected),
+        "panic message {message:?} does not name the caller {expected}"
+    );
+}
+
 // Import builders from compliance test's wire_format helpers
 #[path = "compliance/wire_format/helpers.rs"]
 mod wire_format_helpers;
