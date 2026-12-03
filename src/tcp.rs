@@ -1843,10 +1843,12 @@ mod tests {
         );
 
         // No byte gets written: the peer counts as stalled after the timeout...
+        // (bounded: a sender that never gives up must fail, not hang the test)
         let start = tokio::time::Instant::now();
-        let dropped = sender.send(message(1), peer).await;
+        let dropped =
+            tokio::time::timeout(Duration::from_secs(5), sender.send(message(1), peer)).await;
         assert!(
-            matches!(dropped, Err(SendFailure::Dropped)),
+            matches!(dropped, Ok(Err(SendFailure::Dropped))),
             "message 1 not dropped"
         );
         assert!(start.elapsed() >= STALLED_CONNECTION_TIMEOUT);
