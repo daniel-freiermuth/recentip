@@ -13,6 +13,15 @@ Reproduce locally with
 parallel builds exceed the build timeout (3x baseline) and report TIMEOUT for
 mutants that are actually caught.
 
+In a git worktree `.git` is a file, so `build.rs`'s
+`rerun-if-changed=.git/HEAD` names a missing path and cargo reruns the build
+script, recompiling `recentip`, on every invocation. cargo-mutants' test
+phase then starts with a ~1 min recompile, and `--timeout 60` (CI's value)
+reports TIMEOUT for mutants that are caught. Locally use a larger
+`--timeout` (and `--baseline skip` if the baseline hits a flake), then read
+the nextest `Summary [..s]` line in `mutants.out/log/<mutant>.log`: that
+run time is what must stay well below 60 s.
+
 The event loop's `tokio::select!` is unbiased (random start branch, ~13
 branches). A test for an ordering between two ready branches with only one
 queued item detects a lost ordering in only ~1 of 13 runs, so cargo-mutants
@@ -31,7 +40,13 @@ TIMEOUT fails the job like MISSED. nextest's fail-fast waits for tests that
 are already running (`--max-fail 1:wait` is the default), so one test that a
 mutant hangs turns the mutant into TIMEOUT even if another test failed at
 once. Give every test that can wait on the mutated path an overall bound
-(e.g. bound a whole flood, not each send). A mutant that makes a task spin
+(e.g. bound a whole flood, not each send), and keep it well below the
+mutation test timeout (`minimum_test_timeout` = 60 s, measured for the whole
+nextest run): a test that only fails at its own 60 s bound is reported as
+TIMEOUT. A reader waiting for a last message that a mutant may drop should
+stop once nothing arrived for a few seconds, see
+`tcp::tests::slow_steady_reader_receives_every_notification`.
+A mutant that makes a task spin
 without awaiting anything (an async fn replaced by an immediately ready
 value inside a `select!` loop) blocks every runtime it runs on, turmoil
 included; it can only be excluded (`exclude_re` in `.cargo/mutants.toml`).
