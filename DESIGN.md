@@ -290,7 +290,8 @@ The library abstracts network I/O via async traits, enabling different socket im
 ```rust
 /// Async UDP socket abstraction
 pub trait UdpSocket: Send + Sync + Sized + 'static {
-    fn bind(addr: SocketAddr) -> impl Future<Output = io::Result<Self>> + Send;
+    fn bind(addr: SocketAddr) -> impl Future<Output = io::Result<Self>> + Send;        // exclusive (RPC)
+    fn bind_shared(addr: SocketAddr) -> impl Future<Output = io::Result<Self>> + Send; // shared (SD only)
     fn send_to(&self, buf: &[u8], target: SocketAddr) -> impl Future<Output = io::Result<usize>> + Send;
     fn recv_from(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send;
     fn join_multicast_v4(&self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> io::Result<()>;

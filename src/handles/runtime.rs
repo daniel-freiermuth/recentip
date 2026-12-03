@@ -175,7 +175,7 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
         } else {
             SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.sd_port)
         };
-        let sd_multicast_socket = U::bind(mc_bind_addr).await?;
+        let sd_multicast_socket = U::bind_shared(mc_bind_addr).await?;
 
         if let Err(e) = sd_multicast_socket.set_multicast_if_v4(sd_unicast.get()) {
             tracing::warn!(
@@ -190,7 +190,7 @@ impl<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>> SomeIp<U, T, L> {
         // Unicast socket: only created in dual-socket mode.
         let uc_addr = SocketAddrV4::new(sd_unicast.get(), config.sd_port);
         let sd_unicast_socket: Option<U> = if dual_socket {
-            Some(U::bind(uc_addr).await?)
+            Some(U::bind_shared(uc_addr).await?)
         } else {
             None
         };
