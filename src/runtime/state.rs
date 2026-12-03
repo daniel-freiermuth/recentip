@@ -701,10 +701,7 @@ impl RuntimeState {
         // (server-path messages pass subscription_id = 0). Starting from 1 ensures
         // no subscription ever gets conn_key == 0, preventing accidental delivery of
         // server-path notifications to the first TCP subscription.
-        let mut slot = 1u64;
-        while taken.contains(&slot) {
-            slot += 1;
-        }
+        let slot = smallest_free_tcp_slot(&taken);
         self.pending_tcp_conn_keys
             .entry(service_key)
             .or_default()
@@ -746,15 +743,10 @@ impl RuntimeState {
             .filter(|&slot| slot != 0 && !taken.contains(&slot))
             .min();
         let slot = bound_to_port.unwrap_or_else(|| {
-            let occupied: HashSet<u64> = slots.iter().map(|&(slot, _)| slot).collect();
-            let mut slot = 1u64;
-            while taken.contains(&slot)
-                || occupied.contains(&slot)
-                || self.is_tcp_connection_in_use(server, slot, service_key)
-            {
-                slot += 1;
-            }
-            slot
+            let mut claimed = taken;
+            claimed.extend(slots.iter().map(|&(slot, _)| slot));
+            claimed.extend(self.tcp_slots_claimed_by_others(server, service_key));
+            smallest_free_tcp_slot(&claimed)
         });
         self.pending_tcp_conn_keys
             .entry(service_key)
@@ -795,30 +787,31 @@ impl RuntimeState {
             .remove(&(service_key, conn_key));
     }
 
-    /// Whether a subscription other than the one `subscriber` is setting up on
-    /// `conn_key` may use the pooled TCP connection `(server, conn_key)`.
+    /// `conn_key`s whose pooled connection to `server` a subscription other than
+    /// the one `subscriber` is setting up may use.
     ///
     /// Subscriptions of every service count: services offered on the same server
     /// endpoint get the same `conn_key` slots and share those connections. An
-    /// in-flight Subscribe of another service holding `conn_key` counts too,
-    /// since its task may already have been handed this connection (pending keys
-    /// do not record the server, so they count for every server).
-    pub(crate) fn is_tcp_connection_in_use(
+    /// in-flight Subscribe of another service counts too, since its task may
+    /// already have been handed its slot's connection (pending keys do not
+    /// record the server, so they count for every server).
+    fn tcp_slots_claimed_by_others(
         &self,
         server: SocketAddrV4,
-        conn_key: u64,
         subscriber: ServiceKey,
-    ) -> bool {
-        self.subscriptions
+    ) -> impl Iterator<Item = u64> {
+        let committed = self
+            .subscriptions
             .values()
             .flatten()
-            .any(|sub| sub.tcp_server_endpoint == Some(server) && sub.tcp_conn_key == conn_key)
-            || self
-                .pending_tcp_conn_keys
-                .iter()
-                .any(|(service_key, pending)| {
-                    *service_key != subscriber && pending.contains(&conn_key)
-                })
+            .filter(move |sub| sub.tcp_server_endpoint == Some(server))
+            .map(|sub| sub.tcp_conn_key);
+        let in_flight = self
+            .pending_tcp_conn_keys
+            .iter()
+            .filter(move |&(&service_key, _)| service_key != subscriber)
+            .flat_map(|(_, pending)| pending.iter().copied());
+        committed.chain(in_flight)
     }
 
     /// Get next session ID for multicast SD messages
@@ -1062,6 +1055,17 @@ impl RuntimeState {
 
         eventgroups_to_subscribe
     }
+}
+
+/// Smallest TCP `conn_key` slot from 1 up that is not in `claimed`.
+///
+/// `n` claimed slots leave at least one of `1..=n + 1` free, so the search is
+/// bounded by the size of `claimed`.
+fn smallest_free_tcp_slot(claimed: &HashSet<u64>) -> u64 {
+    let last = claimed.len() as u64 + 1;
+    (1..last)
+        .find(|slot| !claimed.contains(slot))
+        .unwrap_or(last)
 }
 
 // ============================================================================
