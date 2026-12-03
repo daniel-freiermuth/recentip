@@ -12,3 +12,4 @@ QNX cross-checking (researched 2026-10):
   tokio 1.53.1 then fails on `libc::unpcbid`/`LOCAL_PEEREID`.
 - QNX SDP 8.0 targets (aarch64-unknown-qnx, target_os = "qnx"): mio 1.2.4 (missing selector/waker
   modules) and socket2 0.6.5 (IPV6_ADD_MEMBERSHIP) do not compile yet.
+- Locally (2026-12), nightly-2026-08-14 has no `rust-src`; `cargo +nightly check -Zbuild-std ...` works instead.
