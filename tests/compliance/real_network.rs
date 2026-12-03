@@ -1349,6 +1349,122 @@ async fn tcp_two_services_same_server_port_fixed_client_port_real_network() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// Like `tcp_two_services_same_server_port_fixed_client_port_real_network`,
+/// but both services are subscribed concurrently: the second Subscribe is
+/// handled while the first one's connection is still being established.
+/// Both must share that connection (connecting a second time from the same
+/// client port to the same server fails with `AddrNotAvailable`).
+#[tokio::test]
+async fn tcp_two_services_concurrent_subscribe_same_fixed_client_port_real_network() {
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    const SVC_A: u16 = 0x1242;
+    const SVC_B: u16 = 0x1243;
+    const SVC_VERSION: (u8, u32) = (1, 0);
+    const SERVER_TCP_PORT: u16 = 19915;
+    // Below the Linux default ephemeral range (32768–60999).
+    const CLIENT_TCP_PORT: u16 = 19916;
+
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let (port_a_tx, mut port_a_rx) = mpsc::channel::<u16>(1);
+    let (port_b_tx, mut port_b_rx) = mpsc::channel::<u16>(1);
+    let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+
+    let server_handle = tokio::spawn(async move {
+        let runtime = recentip::configure()
+            .sd_multicast_group("239.255.255.250".parse().unwrap())
+            .sd_unicast("127.0.0.2".parse().unwrap())
+            .start()
+            .await
+            .expect("Server runtime");
+
+        let mut offering_a = runtime
+            .offer(SVC_A, InstanceId::Id(0x0001))
+            .version(SVC_VERSION.0, SVC_VERSION.1)
+            .tcp_port(SERVER_TCP_PORT)
+            .start()
+            .await
+            .expect("Offer service A");
+        let mut offering_b = runtime
+            .offer(SVC_B, InstanceId::Id(0x0001))
+            .version(SVC_VERSION.0, SVC_VERSION.1)
+            .tcp_port(SERVER_TCP_PORT)
+            .start()
+            .await
+            .expect("Offer service B on shared TCP port");
+
+        ready_tx.send(()).await.ok();
+
+        let observe_a = async {
+            if let Some(ServiceEvent::Subscribe { client, .. }) = offering_a.next().await {
+                port_a_tx.send(client.address.port()).await.ok();
+            }
+        };
+        let observe_b = async {
+            if let Some(ServiceEvent::Subscribe { client, .. }) = offering_b.next().await {
+                port_b_tx.send(client.address.port()).await.ok();
+            }
+        };
+        tokio::join!(observe_a, observe_b);
+
+        done_rx.recv().await;
+    });
+
+    ready_rx.recv().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .start()
+        .await
+        .expect("Client runtime");
+
+    let policy = TransportPolicy::new(vec![TransportPreference::tcp().with_port(CLIENT_TCP_PORT)]);
+    let find = |service_id| {
+        let policy = policy.clone();
+        let runtime = &runtime;
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                runtime.find(service_id).instance(InstanceId::Id(0x0001)),
+            )
+            .await
+            .expect("Discovery timeout")
+            .expect("Service available")
+            .with_transport_policy(policy)
+        }
+    };
+    let proxy_a = find(SVC_A).await;
+    let proxy_b = find(SVC_B).await;
+
+    let eventgroup = EventgroupId::new(1).unwrap();
+    let (sub_a, sub_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(proxy_a.subscribe(eventgroup), proxy_b.subscribe(eventgroup))
+    })
+    .await
+    .expect("Subscribe timeout");
+    let _sub_a = sub_a.expect("Subscribe A success");
+    let _sub_b = sub_b.expect("Subscribe B success: must share A's connection from the same port");
+
+    let port_a = tokio::time::timeout(Duration::from_secs(5), port_a_rx.recv())
+        .await
+        .expect("port A observation timeout")
+        .expect("server must observe Subscribe A");
+    let port_b = tokio::time::timeout(Duration::from_secs(5), port_b_rx.recv())
+        .await
+        .expect("port B observation timeout")
+        .expect("server must observe Subscribe B");
+    assert_eq!(port_a, CLIENT_TCP_PORT);
+    assert_eq!(port_b, CLIENT_TCP_PORT);
+
+    done_tx.send(()).await.ok();
+    server_handle.await.expect("Server task");
+
+    runtime.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 // ============================================================================
 // TCP same-service-id different major version: shared-port fails, diff ports +
 // fixed client port succeeds — real_network
@@ -1749,6 +1865,160 @@ async fn tcp_one_service_two_subs_two_port_policy_fallback_real_network() {
     assert_eq!(
         observed2, PORT_B,
         "second Subscribe must fall back to PORT_B ({PORT_B}), got {observed2}"
+    );
+
+    done_tx.send(()).await.ok();
+    server_handle.await.expect("Server task");
+
+    runtime.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+// ============================================================================
+// TCP re-subscribe after drop with a fixed client port — real_network
+// ============================================================================
+
+/// Subscribe to eventgroup 1 with a policy pinning the local TCP port to
+/// `port`; returns the subscription and the client port the server observed.
+async fn subscribe_tcp_from_port(
+    proxy: &recentip::OfferedService,
+    port: u16,
+    observed_ports: &mut mpsc::Receiver<u16>,
+) -> (recentip::Subscription, u16) {
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    let proxy = proxy
+        .clone()
+        .with_transport_policy(TransportPolicy::new(vec![
+            TransportPreference::tcp().with_port(port),
+        ]));
+    let subscription = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy.subscribe(EventgroupId::new(1).unwrap()),
+    )
+    .await
+    .expect("Subscribe timeout")
+    .unwrap_or_else(|e| panic!("Subscribe from port {port} must succeed: {e:?}"));
+    let observed = tokio::time::timeout(Duration::from_secs(5), observed_ports.recv())
+        .await
+        .expect("port observation timeout")
+        .expect("server must observe the Subscribe");
+    (subscription, observed)
+}
+
+/// TCP subscriptions with fixed client ports are dropped and re-made in turn:
+/// `PORT_A`, drop, `PORT_B`, drop, `PORT_B`; then `PORT_A` while that last
+/// subscription is still live, both dropped, and `PORT_A` once more.
+///
+/// The runtime keeps the connection of a dropped subscription open. A
+/// subscription must never inherit such a connection bound to another port
+/// (the `TransportPreference::with_port` contract), and must reuse the unused
+/// connection already bound to its port, whichever slot it sits on:
+/// connecting again from that port while the old connection still holds the
+/// 4-tuple fails with `AddrNotAvailable`.
+///
+/// Assertions: the server observes every Subscribe from the requested port,
+/// and every Subscribe succeeds.
+#[tokio::test]
+async fn tcp_resubscribe_after_drop_honours_fixed_port_real_network() {
+    const SVC_ID: u16 = 0x1240;
+    const SVC_VERSION: (u8, u32) = (1, 0);
+    const SERVER_TCP_PORT: u16 = 19909;
+    // Both below the Linux default ephemeral range (32768–60999).
+    const PORT_A: u16 = 19910;
+    const PORT_B: u16 = 19911;
+
+    let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
+    let (port_tx, mut port_rx) = mpsc::channel::<u16>(5);
+    let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+
+    let server_handle = tokio::spawn(async move {
+        let runtime = recentip::configure()
+            .sd_multicast_group("239.255.255.250".parse().unwrap())
+            .sd_unicast("127.0.0.2".parse().unwrap())
+            .start()
+            .await
+            .expect("Server runtime");
+
+        let mut offering = runtime
+            .offer(SVC_ID, InstanceId::Id(0x0001))
+            .version(SVC_VERSION.0, SVC_VERSION.1)
+            .tcp_port(SERVER_TCP_PORT)
+            .start()
+            .await
+            .expect("Offer service");
+
+        ready_tx.send(()).await.ok();
+
+        loop {
+            tokio::select! {
+                event = offering.next() => match event {
+                    Some(ServiceEvent::Subscribe { client, .. }) => {
+                        port_tx.send(client.address.port()).await.ok();
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+                _ = done_rx.recv() => break,
+            }
+        }
+    });
+
+    ready_rx.recv().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let runtime = recentip::configure()
+        .sd_multicast_group("239.255.255.250".parse().unwrap())
+        .sd_unicast("127.0.0.1".parse().unwrap())
+        .start()
+        .await
+        .expect("Client runtime");
+
+    let proxy = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
+    )
+    .await
+    .expect("Discovery timeout")
+    .expect("Service available");
+
+    let (sub_a, observed_a) = subscribe_tcp_from_port(&proxy, PORT_A, &mut port_rx).await;
+    assert_eq!(
+        observed_a, PORT_A,
+        "first Subscribe must use PORT_A ({PORT_A}), got {observed_a}"
+    );
+    drop(sub_a);
+
+    let (sub_b, observed_b) = subscribe_tcp_from_port(&proxy, PORT_B, &mut port_rx).await;
+    assert_eq!(
+        observed_b, PORT_B,
+        "Subscribe after dropping the PORT_A subscription must use its own fixed \
+         PORT_B ({PORT_B}), got {observed_b}"
+    );
+    drop(sub_b);
+
+    let (sub_c, observed_c) = subscribe_tcp_from_port(&proxy, PORT_B, &mut port_rx).await;
+    assert_eq!(
+        observed_c, PORT_B,
+        "re-Subscribe from the same fixed PORT_B ({PORT_B}) must reuse its connection, \
+         got {observed_c}"
+    );
+
+    // Two live subscriptions on two slots, then both dropped: the unused
+    // connections stay, one bound to each port.
+    let (sub_d, observed_d) = subscribe_tcp_from_port(&proxy, PORT_A, &mut port_rx).await;
+    assert_eq!(
+        observed_d, PORT_A,
+        "second live Subscribe must use PORT_A ({PORT_A}), got {observed_d}"
+    );
+    drop(sub_c);
+    drop(sub_d);
+
+    let (_sub_e, observed_e) = subscribe_tcp_from_port(&proxy, PORT_A, &mut port_rx).await;
+    assert_eq!(
+        observed_e, PORT_A,
+        "re-Subscribe from PORT_A ({PORT_A}) must reuse the unused connection bound to it, \
+         got {observed_e}"
     );
 
     done_tx.send(()).await.ok();

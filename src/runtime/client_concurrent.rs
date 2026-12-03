@@ -140,6 +140,7 @@ pub async fn handle_subscribe_tcp<T: TcpStream>(
                 endpoint_for_subscribe,
                 false,
                 routing_conn_key,
+                Some(tcp_endpoint),
                 Transport::Tcp,
             );
 
