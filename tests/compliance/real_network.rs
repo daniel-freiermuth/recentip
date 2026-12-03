@@ -588,8 +588,10 @@ async fn udp_fixed_port_free_after_runtime_shutdown_real_network() {
             .expect("Offer service");
         runtime.shutdown().await;
 
-        // Synchronous bind: no await point that would let the runtime's socket
-        // tasks run after shutdown() has returned.
+        // Synchronous bind right after shutdown() returned. The 2 workers can still run a
+        // socket task in parallel, so this end-to-end check only catches a shutdown that
+        // does not wait for its socket tasks when the bind wins that race; the unit test
+        // `close_udp_rpc_sockets_releases_offered_port_before_returning` checks it reliably.
         let port_free = std::net::UdpSocket::bind(("127.0.0.1", SERVER_UDP_PORT));
         assert!(
             port_free.is_ok(),
