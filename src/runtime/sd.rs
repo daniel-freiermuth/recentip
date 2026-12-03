@@ -79,7 +79,7 @@ pub enum Action {
         message: SdMessage,
         target: SocketAddrV4,
     },
-    /// Notify find requests about a discovered service
+    /// Notify find requests about a discovered service and stop them (feat_req_someipsd_867)
     NotifyFound {
         key: ServiceKey,
         endpoints: OfferedEndpoints,

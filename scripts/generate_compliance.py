@@ -44,6 +44,27 @@ def load_coverage(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+def active_requirements_to_tests(coverage: dict) -> dict[str, list[str]]:
+    """Requirement -> tests mapping restricted to tests that actually run.
+
+    An #[ignore]d test verifies nothing, so it must not mark a requirement as
+    covered. A test name is treated as ignored only if no non-ignored test shares it.
+    Mirrors `active_requirements_to_tests` in build.rs.
+    """
+    tests = coverage.get("tests", [])
+    active_names = {t["test_name"] for t in tests if not t.get("is_ignored", False)}
+    ignored_names = {
+        t["test_name"] for t in tests
+        if t.get("is_ignored", False) and t["test_name"] not in active_names
+    }
+    active = {}
+    for req_id, names in coverage.get("requirements_to_tests", {}).items():
+        running = [n for n in names if n not in ignored_names]
+        if running:
+            active[req_id] = running
+    return active
+
+
 def generate_compliance_md(
     requirements: dict[str, Requirement],
     coverage: dict,
@@ -51,7 +72,7 @@ def generate_compliance_md(
 ):
     """Generate the COMPLIANCE.md file."""
     
-    req_to_tests = coverage.get("requirements_to_tests", {})
+    req_to_tests = active_requirements_to_tests(coverage)
     
     # Categorize requirements
     covered = []
@@ -238,7 +259,7 @@ def main():
     generate_compliance_md(requirements, coverage, output_path)
     
     # Print summary
-    req_to_tests = coverage.get("requirements_to_tests", {})
+    req_to_tests = active_requirements_to_tests(coverage)
     print(f"\nCoverage: {len(req_to_tests)}/{len(requirements)} requirements ({len(req_to_tests)/len(requirements)*100:.1f}%)")
     
     return 0

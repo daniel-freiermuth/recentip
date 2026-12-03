@@ -543,6 +543,20 @@ fn parse_method_message(data: &Bytes, from: SocketAddrV4) -> Option<(Header, Byt
     Some((header, payload))
 }
 
+/// Socket an outgoing SD message is sent from.
+///
+/// Unicast SD goes out on the unicast socket (dual-socket mode) so its source IP matches
+/// `sd_unicast`: the multicast socket is bound to the multicast address, and its source IP for
+/// unicast sends is routing-determined (e.g. 127.0.0.1), not the configured `sd_unicast` IP.
+/// Multicast SD and single-socket mode use the multicast socket.
+fn sd_send_socket<'a, S>(message: &SdMessage, multicast: &'a S, unicast: Option<&'a S>) -> &'a S {
+    if message.flags & SdMessage::FLAG_UNICAST != 0 {
+        unicast.unwrap_or(multicast)
+    } else {
+        multicast
+    }
+}
+
 /// Execute an action
 async fn execute_action<U: UdpSocket, T: TcpStream>(
     sd_multicast_socket: &U,
@@ -558,15 +572,12 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
     tcp_pool: &Arc<TcpConnectionPool<T>>,
 ) {
     match action {
-        Action::SendSd { message, target } => {
-            // Determine if this is multicast or unicast based on the FLAG_UNICAST bit in the message
-            // Per feat_req_someipsd_41, use separate session counters
-            let is_unicast = (message.flags & SdMessage::FLAG_UNICAST) != 0;
-            let session_id = if is_unicast {
-                state.next_unicast_session_id()
-            } else {
-                state.next_multicast_session_id()
-            };
+        Action::SendSd {
+            mut message,
+            target,
+        } => {
+            // Session counter and Reboot flag per channel (feat_req_someipsd_41, _765)
+            let session_id = state.next_sd_session_id(&mut message);
             let entry_types: Vec<String> = message
                 .entries
                 .iter()
@@ -581,20 +592,17 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
                 "[{:?}] Sending SD to {} ({}): session_id={}, {} entries: {:?}",
                 tokio::time::Instant::now(),
                 target,
-                if is_unicast { "unicast" } else { "multicast" },
+                if message.flags & SdMessage::FLAG_UNICAST != 0 {
+                    "unicast"
+                } else {
+                    "multicast"
+                },
                 session_id,
                 message.entries.len(),
                 entry_types
             );
             let data = message.serialize(session_id);
-            // Unicast sends must use the unicast socket so the source IP matches sd_unicast.
-            // The mc_socket is bound to the multicast address; its source IP for unicast
-            // sends is routing-determined (127.0.0.1), not the configured sd_unicast IP.
-            let socket = if is_unicast {
-                sd_unicast_socket.unwrap_or(sd_multicast_socket)
-            } else {
-                sd_multicast_socket
-            };
+            let socket = sd_send_socket(&message, sd_multicast_socket, sd_unicast_socket);
             if let Err(e) = socket.send_to(&data, target).await {
                 tracing::error!("Failed to send SD message: {}", e);
             }
@@ -604,16 +612,19 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
             endpoints,
             sd_endpoint,
         } => {
-            // Find all matching find requests and notify them
-            for (req_key, request) in &state.find_requests {
-                if req_key.matches(found_key) {
-                    let _ = request.notify.try_send(ServiceAvailability::Available {
-                        key: found_key,
-                        offered_endpoints: endpoints.clone(),
-                        sd_endpoint,
-                    });
+            // Notify all matching find requests and stop them: no further FindService
+            // is sent once the corresponding OfferService arrived (feat_req_someipsd_867)
+            state.find_requests.retain(|req_key, request| {
+                if !req_key.matches(found_key) {
+                    return true;
                 }
-            }
+                let _ = request.notify.try_send(ServiceAvailability::Available {
+                    key: found_key,
+                    offered_endpoints: endpoints.clone(),
+                    sd_endpoint,
+                });
+                false
+            });
         }
         Action::SendClientMessage {
             data,
@@ -1643,6 +1654,32 @@ mod tests {
 
     const TARGET_A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 10), 30490);
     const TARGET_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 20), 30490);
+
+    /// Unicast SD must leave from the unicast socket in dual-socket mode so its source IP is
+    /// `sd_unicast`; multicast SD (with or without Reboot) always uses the multicast socket.
+    #[test]
+    fn sd_send_socket_follows_unicast_flag() {
+        let unicast_msg = SdMessage::new(SdMessage::FLAG_UNICAST | SdMessage::FLAG_REBOOT);
+        let multicast_msgs = [SdMessage::new(SdMessage::FLAG_REBOOT), SdMessage::new(0)];
+
+        assert_eq!(
+            *sd_send_socket(&unicast_msg, &"multicast", Some(&"unicast")),
+            "unicast"
+        );
+        assert_eq!(
+            *sd_send_socket(&unicast_msg, &"multicast", None),
+            "multicast",
+            "single-socket mode sends unicast SD on the only socket"
+        );
+        for message in &multicast_msgs {
+            assert_eq!(
+                *sd_send_socket(message, &"multicast", Some(&"unicast")),
+                "multicast",
+                "flags {:#04X}",
+                message.flags
+            );
+        }
+    }
 
     fn endpoint(last_octet: u8, port: u16) -> SdOption {
         SdOption::Ipv4Endpoint {
