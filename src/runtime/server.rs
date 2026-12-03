@@ -62,7 +62,7 @@ use super::command::ServiceRequest;
 use super::sd::{Action, build_stop_offer_message};
 use super::state::{
     OfferedService, PendingServerResponse, RpcMessage, RpcSendMessage, RpcTransportSender,
-    RuntimeState, ServiceKey, SubscriberKey,
+    RuntimeState, ServerUdpRpcSocket, ServiceKey, SubscriberKey,
 };
 use crate::config::RuntimeConfig;
 use crate::error::{Error, Result};
@@ -155,7 +155,7 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
                     let rpc_addr = SocketAddrV4::new(*state.local_endpoint.ip(), candidate);
                     match U::bind(rpc_addr).await {
                         Ok(rpc_socket) => {
-                            match spawn_rpc_socket_task(rpc_socket, rpc_tx.clone()) {
+                            match spawn_rpc_socket_task(state, rpc_socket, rpc_tx.clone()) {
                                 Ok((endpoint, rpc_send_tx)) => {
                                     udp_endpoint = Some(endpoint);
                                     udp_transport = Some(RpcTransportSender::Udp(rpc_send_tx));
@@ -194,21 +194,28 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
                     ))));
                     return;
                 }
+            } else if let Some((endpoint, rpc_send_tx)) = reclaim_udp_rpc_socket(state, port).await
+            {
+                // A stopped offering's socket on this port is still open: take it over.
+                udp_endpoint = Some(endpoint);
+                udp_transport = Some(RpcTransportSender::Udp(rpc_send_tx));
             } else {
                 // Explicit port: single attempt, no retry.
                 let rpc_addr = SocketAddrV4::new(*state.local_endpoint.ip(), port);
                 match U::bind(rpc_addr).await {
-                    Ok(rpc_socket) => match spawn_rpc_socket_task(rpc_socket, rpc_tx.clone()) {
-                        Ok((endpoint, rpc_send_tx)) => {
-                            udp_endpoint = Some(endpoint);
-                            udp_transport = Some(RpcTransportSender::Udp(rpc_send_tx));
+                    Ok(rpc_socket) => {
+                        match spawn_rpc_socket_task(state, rpc_socket, rpc_tx.clone()) {
+                            Ok((endpoint, rpc_send_tx)) => {
+                                udp_endpoint = Some(endpoint);
+                                udp_transport = Some(RpcTransportSender::Udp(rpc_send_tx));
+                            }
+                            Err(e) => {
+                                tracing::error!("Failed to get local address for UDP RPC: {}", e);
+                                let _ = response.send(Err(Error::Io(e)));
+                                return;
+                            }
                         }
-                        Err(e) => {
-                            tracing::error!("Failed to get local address for UDP RPC: {}", e);
-                            let _ = response.send(Err(Error::Io(e)));
-                            return;
-                        }
-                    },
+                    }
                     Err(e) => {
                         tracing::error!("Failed to bind UDP RPC on {}: {}", rpc_addr, e);
                         let _ = response.send(Err(Error::Io(e)));
@@ -889,8 +896,10 @@ fn find_shareable_tcp_socket(
         })
 }
 
-/// Spawns a task to handle an RPC socket shared by one or more services
+/// Spawns a task to handle an RPC socket shared by one or more services, and tracks it
+/// in `state.server_udp_rpc_sockets`.
 pub fn spawn_rpc_socket_task<U: UdpSocket>(
+    state: &mut RuntimeState,
     rpc_socket: U,
     rpc_tx_to_runtime: mpsc::Sender<RpcMessage>,
 ) -> std::io::Result<(SocketAddrV4, mpsc::Sender<RpcSendMessage>)> {
@@ -898,7 +907,7 @@ pub fn spawn_rpc_socket_task<U: UdpSocket>(
     let local_port = local_endpoint.port();
     let (send_tx, mut send_rx) = mpsc::channel::<RpcSendMessage>(100);
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut buf = [0u8; 65535];
 
         loop {
@@ -912,8 +921,7 @@ pub fn spawn_rpc_socket_task<U: UdpSocket>(
                             };
                             let data = received.to_vec();
                             let msg = RpcMessage { local_port, data: data.into(), from };
-                            if rpc_tx_to_runtime.send(msg).await.is_err() {
-                                tracing::debug!("RPC socket task on port {local_port} shutting down - runtime closed");
+                            if !forward_rpc_message(&rpc_socket, &rpc_tx_to_runtime, &mut send_rx, msg).await {
                                 break;
                             }
                         }
@@ -926,9 +934,7 @@ pub fn spawn_rpc_socket_task<U: UdpSocket>(
                 // Send outgoing RPC messages - exit when channel closes
                 msg = send_rx.recv() => {
                     if let Some(send_msg) = msg {
-                        if let Err(e) = rpc_socket.send_to(&send_msg.data, send_msg.to).await {
-                            tracing::error!("Error sending on RPC socket port {local_port}: {e}");
-                        }
+                        send_rpc_message(&rpc_socket, send_msg, local_port).await;
                     } else {
                         // Sender was dropped (service stopped offering) - exit
                         tracing::debug!("RPC socket task on port {local_port} shutting down - sender dropped");
@@ -939,5 +945,106 @@ pub fn spawn_rpc_socket_task<U: UdpSocket>(
         }
     });
 
+    // Entries of ended tasks are no longer needed; their ports are free.
+    state
+        .server_udp_rpc_sockets
+        .retain(|_, socket| !socket.task.is_finished());
+    state.server_udp_rpc_sockets.insert(
+        local_port,
+        ServerUdpRpcSocket {
+            task,
+            endpoint: local_endpoint,
+            send_tx: send_tx.downgrade(),
+        },
+    );
+
     Ok((local_endpoint, send_tx))
+}
+
+async fn send_rpc_message<U: UdpSocket>(rpc_socket: &U, msg: RpcSendMessage, local_port: u16) {
+    if let Err(e) = rpc_socket.send_to(&msg.data, msg.to).await {
+        tracing::error!("Error sending on RPC socket port {local_port}: {e}");
+    }
+}
+
+/// Forward a received RPC message to the runtime task.
+///
+/// While the runtime channel is full, keep sending the queued outgoing messages: the
+/// runtime may itself be waiting for this task to release its port
+/// (`reclaim_udp_rpc_socket`). Returns `false` when the task should end: the runtime is
+/// gone, or the last sender is gone (no offering and no pending response uses this
+/// socket any more, so nothing could answer the request).
+async fn forward_rpc_message<U: UdpSocket>(
+    rpc_socket: &U,
+    rpc_tx_to_runtime: &mpsc::Sender<RpcMessage>,
+    send_rx: &mut mpsc::Receiver<RpcSendMessage>,
+    msg: RpcMessage,
+) -> bool {
+    let local_port = msg.local_port;
+    loop {
+        tokio::select! {
+            permit = rpc_tx_to_runtime.reserve() => {
+                let Ok(permit) = permit else {
+                    tracing::debug!("RPC socket task on port {local_port} shutting down - runtime closed");
+                    return false;
+                };
+                permit.send(msg);
+                return true;
+            }
+            outgoing = send_rx.recv() => {
+                let Some(send_msg) = outgoing else {
+                    tracing::debug!("RPC socket task on port {local_port} shutting down - sender dropped");
+                    return false;
+                };
+                send_rpc_message(rpc_socket, send_msg, local_port).await;
+            }
+        }
+    }
+}
+
+/// Before binding the fixed UDP RPC `port` again, deal with a socket this runtime still
+/// holds on it although no offered service uses it any more.
+///
+/// - Still open (a response to a request it received is pending): returns it, and the
+///   new offering takes it over.
+/// - Closing (no sender left): waits until its task has released the port.
+///
+/// While an offered service uses `port`, nothing is done; binding it then reports
+/// `AddrInUse`, as the port really is in use.
+async fn reclaim_udp_rpc_socket(
+    state: &mut RuntimeState,
+    port: u16,
+) -> Option<(SocketAddrV4, mpsc::Sender<RpcSendMessage>)> {
+    let port_offered = state
+        .offered
+        .values()
+        .any(|svc| svc.udp_endpoint.is_some_and(|ep| ep.port() == port));
+    if port_offered {
+        return None;
+    }
+    let previous = state.server_udp_rpc_sockets.remove(&port)?;
+    if let Some(send_tx) = previous.send_tx.upgrade() {
+        let endpoint = previous.endpoint;
+        state.server_udp_rpc_sockets.insert(port, previous);
+        return Some((endpoint, send_tx));
+    }
+    // No sender left: the task sends what is still queued, then exits.
+    if let Err(e) = previous.task.await {
+        tracing::warn!("UDP RPC socket task on port {} failed: {}", port, e);
+    }
+    None
+}
+
+/// Close all server UDP RPC sockets and wait until their ports are released.
+///
+/// Called on shutdown, after all pending responses have been handed to the sockets:
+/// dropping the offered services drops the last senders, each task sends what is still
+/// queued and exits.
+pub async fn close_udp_rpc_sockets(state: &mut RuntimeState) {
+    state.offered.clear();
+    for (port, socket) in state.server_udp_rpc_sockets.drain() {
+        if let Err(e) = socket.task.await {
+            tracing::warn!("UDP RPC socket task on port {} failed: {}", port, e);
+        }
+    }
 }

@@ -499,6 +499,10 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
             }
         }
     }
+
+    // Release the UDP RPC ports before `shutdown()` returns, so a fixed port can be bound
+    // again right away.
+    server::close_udp_rpc_sockets(&mut state).await;
 }
 
 fn parse_method_message(data: &Bytes, from: SocketAddrV4) -> Option<(Header, Bytes)> {
