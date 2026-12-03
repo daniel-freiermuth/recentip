@@ -1097,14 +1097,13 @@ fn events_received_after_subscribe_ack() {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         // Discover service
-        let proxy = runtime
-            .find(SERVICE_ID)
-            .major_version(MAJOR_VERSION)
-            .instance(InstanceId::Id(INSTANCE_ID));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(SERVICE_ID)
+                .major_version(MAJOR_VERSION)
+                .instance(InstanceId::Id(INSTANCE_ID)),
+        )
+        .await;
         eprintln!("[client] Service discovered");
 
         // Subscribe
@@ -1294,14 +1293,10 @@ fn multi_eventgroup_subscription_fails_if_one_nacked() {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         // Discover the service
-        let proxy = runtime
+        let proxy = crate::helpers::discover(runtime
             .find(SERVICE_ID)
             .major_version(MAJOR_VERSION)
-            .instance(InstanceId::Id(INSTANCE_ID));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+            .instance(InstanceId::Id(INSTANCE_ID))).await;
         eprintln!("[client] Service discovered");
 
         // Subscribe to BOTH eventgroups in a single subscription
@@ -1434,16 +1429,13 @@ async fn discover(
     instance_id: u16,
     major_version: u8,
 ) -> OfferedService {
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    crate::helpers::discover(
         runtime
             .find(service_id)
             .major_version(major_version)
             .instance(InstanceId::Id(instance_id)),
     )
     .await
-    .expect("Discovery timeout")
-    .expect("Service available")
 }
 
 /// Multi-eventgroup all-or-nothing semantics must also hold when the
@@ -1728,14 +1720,10 @@ fn multi_eventgroup_subscription_fails_if_one_nacked_tcp() {
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
         // Discover the service
-        let proxy = runtime
+        let proxy = crate::helpers::discover(runtime
             .find(SERVICE_ID)
             .major_version(MAJOR_VERSION)
-            .instance(InstanceId::Id(INSTANCE_ID));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+            .instance(InstanceId::Id(INSTANCE_ID))).await;
         eprintln!("[client] TCP service discovered");
 
         // Subscribe to BOTH eventgroups in a single subscription

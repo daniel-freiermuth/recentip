@@ -219,15 +219,12 @@ async fn find_wire_service(
         turmoil::net::TcpListener,
     >,
 ) -> OfferedService {
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    crate::helpers::discover(
         runtime
             .find(TEST_SERVICE_ID)
             .instance(InstanceId::Id(0x0001)),
     )
     .await
-    .expect("Discovery timeout")
-    .expect("Service available")
 }
 
 /// Subscribe to eventgroups `1..=count` of `proxy` in one `Subscription`.

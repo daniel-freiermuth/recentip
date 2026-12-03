@@ -90,11 +90,7 @@ fn multiple_clients_call_same_server() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client1").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let response = tokio::time::timeout(
             Duration::from_secs(5),
@@ -114,11 +110,7 @@ fn multiple_clients_call_same_server() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client2").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let response = tokio::time::timeout(
             Duration::from_secs(5),
@@ -138,11 +130,7 @@ fn multiple_clients_call_same_server() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client3").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let response = tokio::time::timeout(
             Duration::from_secs(5),
@@ -221,11 +209,7 @@ fn multiple_clients_subscribe_to_events() {
 
         let runtime = crate::helpers::start_turmoil_runtime("subscriber1").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -250,11 +234,7 @@ fn multiple_clients_subscribe_to_events() {
 
         let runtime = crate::helpers::start_turmoil_runtime("subscriber2").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =
@@ -278,11 +258,7 @@ fn multiple_clients_subscribe_to_events() {
 
         let runtime = crate::helpers::start_turmoil_runtime("subscriber3").await;
 
-        let proxy = runtime.find(TEST_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TEST_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription =

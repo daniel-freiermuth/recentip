@@ -187,13 +187,12 @@ async fn udp_request_response_real_network() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Client discovers and calls service
-    let proxy = client_runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        client_runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"hello"))
@@ -311,13 +310,12 @@ async fn tcp_request_response_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"world"))
@@ -385,13 +383,12 @@ async fn tcp_magic_cookies_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method_id, b"cookie"))
@@ -455,13 +452,12 @@ async fn tcp_multiple_requests_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
 
@@ -569,13 +565,12 @@ async fn udp_events_real_network() {
         .await
         .expect("Client runtime");
 
-    let proxy = runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0001));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001)),
+    )
+    .await;
 
     let eventgroup_id = EventgroupId::new(0x0001).unwrap();
     let mut subscription =
@@ -651,13 +646,12 @@ async fn udp_two_runtimes_same_sd_port() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let proxy = client_runtime
-        .find(ECHO_SERVICE_ID)
-        .instance(InstanceId::Id(0x0003));
-    let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-        .await
-        .expect("Discovery timeout")
-        .expect("Service available");
+    let proxy = crate::helpers::discover(
+        client_runtime
+            .find(ECHO_SERVICE_ID)
+            .instance(InstanceId::Id(0x0003)),
+    )
+    .await;
 
     let method_id = MethodId::new(0x0001).unwrap();
     let response =
@@ -844,14 +838,9 @@ async fn tcp_fixed_client_port_real_network() {
 
     let policy = TransportPolicy::new(vec![TransportPreference::tcp().with_port(CLIENT_TCP_PORT)]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1263,14 +1252,9 @@ async fn tcp_one_service_two_subs_same_client_port_second_fails_real_network() {
 
     let policy = TransportPolicy::new(vec![TransportPreference::tcp().with_port(CLIENT_TCP_PORT)]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     // First subscription: must succeed and bind CLIENT_TCP_PORT.
     let _sub1 = tokio::time::timeout(
@@ -1387,14 +1371,9 @@ async fn tcp_one_service_two_subs_two_port_policy_fallback_real_network() {
         TransportPreference::tcp().with_port(PORT_B),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1523,14 +1502,9 @@ async fn tcp_udp_mixed_policy_cross_transport_fallback_real_network() {
         TransportPreference::udp().with_port(PORT_B),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1669,14 +1643,9 @@ async fn udp_tcp_mixed_policy_cross_transport_fallback_real_network() {
         TransportPreference::tcp().with_port(PORT_B),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1819,14 +1788,9 @@ async fn three_port_policy_udp_tcp_udp_interleaved_fallback_real_network() {
         TransportPreference::udp().with_port(PORT_C),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1968,14 +1932,9 @@ async fn three_port_policy_tcp_udp_tcp_interleaved_fallback_real_network() {
         TransportPreference::tcp().with_port(PORT_C),
     ]);
 
-    let proxy = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)),
-    )
-    .await
-    .expect("Discovery timeout")
-    .expect("Service available")
-    .with_transport_policy(policy);
+    let proxy = crate::helpers::discover(runtime.find(SVC_ID).instance(InstanceId::Id(0x0001)))
+        .await
+        .with_transport_policy(policy);
 
     let _sub1 = tokio::time::timeout(
         Duration::from_secs(5),

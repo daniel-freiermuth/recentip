@@ -107,11 +107,7 @@ fn tcp_basic_subscribe_and_receive_events() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         eprintln!("[client] Service discovered");
 
@@ -212,11 +208,7 @@ fn tcp_multiple_subscribers_receive_events() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut sub = proxy.subscribe(eventgroup).await.unwrap();
@@ -246,11 +238,7 @@ fn tcp_multiple_subscribers_receive_events() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut sub = proxy.subscribe(eventgroup).await.unwrap();
@@ -353,11 +341,7 @@ fn tcp_large_payload_events() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut sub = proxy.subscribe(eventgroup).await.unwrap();
@@ -483,11 +467,7 @@ fn tcp_different_eventgroups() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eg1 = EventgroupId::new(0x0001).unwrap();
         let mut sub = proxy.subscribe(eg1).await.unwrap();
@@ -518,11 +498,7 @@ fn tcp_different_eventgroups() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eg2 = EventgroupId::new(0x0002).unwrap();
         let mut sub = proxy.subscribe(eg2).await.unwrap();
@@ -625,11 +601,7 @@ fn dual_stack_service_client_prefers_tcp() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut sub = proxy.subscribe(eventgroup).await.unwrap();
@@ -716,11 +688,7 @@ fn dual_stack_service_client_prefers_udp() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut sub = proxy.subscribe(eventgroup).await.unwrap();
@@ -814,11 +782,7 @@ fn tcp_only_server_udp_preferring_client() {
             .await
             .unwrap();
 
-        let proxy = runtime.find(TCP_PUB_SUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         // Should succeed even though client prefers UDP - it adapts to TCP
@@ -1119,11 +1083,7 @@ fn tcp_concurrent_subscriptions_isolated_event_delivery() {
             .await
             .unwrap();
 
-        let proxy =
-            tokio::time::timeout(Duration::from_secs(5), runtime.find(TCP_PUB_SUB_SERVICE_ID))
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eg1 = EventgroupId::new(0x0001).unwrap();
         let eg2 = EventgroupId::new(0x0002).unwrap();
@@ -1265,11 +1225,7 @@ fn tcp_subscription_reusing_rpc_connection_receives_events() {
             .await
             .unwrap();
 
-        let proxy =
-            tokio::time::timeout(Duration::from_secs(5), runtime.find(TCP_PUB_SUB_SERVICE_ID))
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         // 1. RPC first — opens the TCP connection (RPC slot).
         proxy
@@ -1519,11 +1475,7 @@ fn tcp_concurrent_subscriptions_same_eventgroup_both_receive_events() {
             .await
             .unwrap();
 
-        let proxy =
-            tokio::time::timeout(Duration::from_secs(5), runtime.find(TCP_PUB_SUB_SERVICE_ID))
-                .await
-                .expect("Discovery timeout")
-                .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(TCP_PUB_SUB_SERVICE_ID)).await;
 
         let eg1 = EventgroupId::new(0x0001).unwrap();
 

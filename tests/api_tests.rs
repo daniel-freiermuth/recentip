@@ -422,11 +422,7 @@ fn library_auto_renews_subscription() {
             .start_turmoil()
             .await
             .unwrap();
-        let proxy = runtime.find(PUBSUB_SERVICE_ID);
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(runtime.find(PUBSUB_SERVICE_ID)).await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
         let mut subscription = proxy.subscribe(eventgroup).await.unwrap();
@@ -623,13 +619,12 @@ fn subscribe_returns_error_on_nack() {
 
         let runtime = crate::helpers::start_turmoil_runtime("client").await;
 
-        let proxy = runtime
-            .find(PUBSUB_SERVICE_ID)
-            .instance(InstanceId::Id(0x0001));
-        let proxy = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("Discovery timeout")
-            .expect("Service available");
+        let proxy = crate::helpers::discover(
+            runtime
+                .find(PUBSUB_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await;
 
         let eventgroup = EventgroupId::new(0x0001).unwrap();
 
