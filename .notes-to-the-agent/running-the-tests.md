@@ -52,6 +52,14 @@ without awaiting anything (an async fn replaced by an immediately ready
 value inside a `select!` loop) blocks every runtime it runs on, turmoil
 included; it can only be excluded (`exclude_re` in `.cargo/mutants.toml`).
 
+A search loop with no bound and no await (`while claimed(slot) { slot += 1 }`)
+turns every mutant that makes the condition always true (`-> true`,
+`&&`→`||`, `==`→`!=` in the predicate) or stops the counter (`+=`→`*=`) into
+TIMEOUT: the test spins forever. Bound such searches by the data instead, e.g.
+the smallest free slot among `1..=n + 1` for `n` claimed slots
+(`runtime::state::smallest_free_tcp_slot`); its mutants then return a wrong
+slot that the unit tests catch.
+
 Conditions that only decide whether to log are MISSED unless a test counts
 the events: install a `tracing_subscriber::Layer` that counts WARN events
 with `tracing::subscriber::set_default` inside a current-thread (e.g.
