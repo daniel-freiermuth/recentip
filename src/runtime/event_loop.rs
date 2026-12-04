@@ -31,7 +31,7 @@ use crate::runtime::{
     sd::{
         Action, build_find_message, build_offer_message, handle_find_request, handle_offer,
         handle_stop_offer as handle_sd_stop_offer, handle_subscribe_ack, handle_subscribe_nack,
-        handle_subscribe_request, handle_unsubscribe_request,
+        handle_subscribe_request, handle_unsubscribe_request, is_tcp_endpoint_in_use,
     },
     server::{self, build_response},
     state::{
@@ -901,7 +901,8 @@ fn handle_peer_reboot(peer_ip: Ipv4Addr, state: &mut RuntimeState) -> Vec<Action
 
 /// Expire services from a rebooted peer
 ///
-/// Returns (has_kept_subscriptions, removed_service_tcp_endpoints)
+/// Returns (has_kept_subscriptions, removed_service_tcp_endpoints). TCP endpoints
+/// that a remaining discovered service still offers are not returned.
 fn expire_services_from_rebooted_peer(
     peer_ip: Ipv4Addr,
     state: &mut RuntimeState,
@@ -989,6 +990,21 @@ fn expire_services_from_rebooted_peer(
             }
         }
     }
+
+    // A pooled TCP connection is keyed by the remote endpoint, so it is shared with
+    // every other service offered on that endpoint (feat_req_someip_644) — in a
+    // split-server topology also with services announced by other SD peers. Only
+    // reset endpoints that no remaining discovered service uses.
+    removed_service_tcp_endpoints.retain(|tcp_endpoint| {
+        let in_use = is_tcp_endpoint_in_use(state, *tcp_endpoint);
+        if in_use {
+            tracing::debug!(
+                "Keeping TCP endpoint {} open: still used by another discovered service",
+                tcp_endpoint
+            );
+        }
+        !in_use
+    });
 
     (has_kept_subscriptions, removed_service_tcp_endpoints)
 }
@@ -2175,6 +2191,73 @@ mod tests {
             rebind.is_ok(),
             "port {} must be free once close_udp_rpc_sockets returned: {rebind:?}",
             endpoint.port()
+        );
+    }
+
+    /// On a peer reboot the client resets the TCP endpoint of a removed service only
+    /// when no remaining discovered service offers it: the pooled connection is keyed
+    /// by the remote endpoint and shared by every service offered there.
+    #[test_log::test]
+    fn handle_peer_reboot_resets_only_tcp_endpoints_no_remaining_service_uses() {
+        let other_peer = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 30490);
+        let rebooted_peer = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 30490);
+        // Also offered by a service of `other_peer`: must stay open.
+        let shared = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 3), 40005);
+        // Offered only by services of the rebooted peer (two of them): must be reset.
+        let exclusive = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 3), 40006);
+
+        let (client_rpc_tx, _) = mpsc::channel(1);
+        let mut state = RuntimeState::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30490),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152),
+            client_rpc_tx,
+            test_config(),
+        );
+        for (service_id, sd_endpoint, tcp) in [
+            (0x0001, other_peer, shared),
+            (0x0002, rebooted_peer, shared),
+            (0x0003, rebooted_peer, exclusive),
+            (0x0004, rebooted_peer, exclusive),
+        ] {
+            state.discovered.insert(
+                ServiceKey {
+                    service_id,
+                    instance_id: 1,
+                    major_version: 1,
+                },
+                crate::runtime::state::DiscoveredService {
+                    offered_endpoints: OfferedEndpoints::TcpOnly(tcp),
+                    sd_endpoint,
+                    minor_version: 0,
+                    ttl_expires: tokio::time::Instant::now() + Duration::from_secs(60),
+                },
+            );
+        }
+
+        let actions = handle_peer_reboot(*rebooted_peer.ip(), &mut state);
+
+        let reset_endpoints: Vec<SocketAddrV4> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::ResetPeerTcpConnections {
+                    client_endpoints, ..
+                } => Some(client_endpoints.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            reset_endpoints.contains(&exclusive),
+            "endpoint used only by expired services must be reset: {reset_endpoints:?}"
+        );
+        assert!(
+            !reset_endpoints.contains(&shared),
+            "endpoint still offered by another peer's service must stay open: {reset_endpoints:?}"
+        );
+        assert_eq!(
+            state.discovered.len(),
+            1,
+            "only the other peer's service remains discovered"
         );
     }
 }

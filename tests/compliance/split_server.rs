@@ -1754,3 +1754,368 @@ fn split_server_tcp_pubsub_isolated_peer_reboot() {
 
     sim.run().unwrap();
 }
+
+// ============================================================================
+// SPLIT SERVER TCP PUB/SUB: PEER REBOOT WITH A SHARED TCP ENDPOINT
+// ============================================================================
+
+const SHARED_ENDPOINT_REBOOT_SERVICE_A_ID: u16 = 0x124A;
+const SHARED_ENDPOINT_REBOOT_SERVICE_B_ID: u16 = 0x124B;
+/// The one TCP port on `rpc_host` that serves both service A and service B.
+const SHARED_ENDPOINT_REBOOT_RPC_PORT: u16 = 40005;
+
+/// [split_server_tcp_pubsub_shared_endpoint_isolated_peer_reboot] A peer reboot
+/// must not close a client TCP connection that a service of another, non-rebooted
+/// SD peer still uses.
+///
+/// Variant of [`split_server_tcp_pubsub_isolated_peer_reboot`] where both services
+/// share **one** TCP endpoint:
+/// - `sd_host_a` (IP A) announces service A at `rpc_host:SHARED_ENDPOINT_REBOOT_RPC_PORT`.
+/// - `rpc_host` (IP R) announces service B at the same `rpc_host` port.
+/// - The client subscribes to both; both subscriptions ride a single pooled TCP
+///   connection (`feat_req_someip_644`), which `rpc_host` accepts exactly once.
+///
+/// When `rpc_host` signals a reboot, only service B (SD source R) is expired and
+/// its subscription ends. Service A is still discovered and subscribed via
+/// `sd_host_a`, so the shared connection must stay open and A's events must keep
+/// arriving on it.
+#[test]
+fn split_server_tcp_pubsub_shared_endpoint_isolated_peer_reboot() {
+    covers!(
+        feat_req_someip_324,   // TCP binding
+        feat_req_someip_644,   // Single TCP connection per client-server pair
+        feat_req_someipsd_872, // Reboot detection triggers TCP reset
+    );
+    configure_tracing();
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    // sd_host_a signals rpc_host once subscription A is acknowledged
+    let (sub_a_tx, sub_a_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let sub_a_rx = Arc::new(Mutex::new(sub_a_rx));
+
+    // -----------------------------------------------------------------------
+    // SD Host A: offers service A on rpc_host's shared port; never reboots
+    // -----------------------------------------------------------------------
+    sim.host("sd_host_a", move || {
+        let sub_a_tx = sub_a_tx.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+            sd_socket
+                .join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+
+            let rpc_host_ip: Ipv4Addr = turmoil::lookup("rpc_host").to_string().parse().unwrap();
+            let multicast_addr: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+            for (session_id, reboot_flag) in [(1, true), (2, false)] {
+                let offer_a = SdOfferBuilder::new(
+                    SHARED_ENDPOINT_REBOOT_SERVICE_A_ID,
+                    0x0001,
+                    rpc_host_ip,
+                    SHARED_ENDPOINT_REBOOT_RPC_PORT,
+                )
+                .version(
+                    ISOLATED_REBOOT_SERVICE_VERSION.0,
+                    ISOLATED_REBOOT_SERVICE_VERSION.1,
+                )
+                .tcp()
+                .ttl(LONG_TTL)
+                .session_id(session_id)
+                .reboot_flag(reboot_flag)
+                .build();
+                sd_socket.send_to(&offer_a, multicast_addr).await?;
+                tracing::info!("SD Host A: Sent offer for service A (session={session_id})");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+
+            let mut buf = [0u8; 1500];
+            let subscribe_addr = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if let Ok((len, addr)) = sd_socket.recv_from(&mut buf).await {
+                        if let Some(hdr) = parse_header(&buf[..len]) {
+                            if hdr.service_id == SD_SERVICE_ID && hdr.method_id == SD_METHOD_ID {
+                                if let Some(sd_msg) =
+                                    ParsedSdMessage::parse(&buf[SOMEIP_HEADER_SIZE..len])
+                                {
+                                    if sd_msg.subscribe_entries().any(|sub| {
+                                        sub.service_id == SHARED_ENDPOINT_REBOOT_SERVICE_A_ID
+                                    }) {
+                                        return Ok::<_, std::io::Error>(addr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("Should receive Subscribe for service A")
+            .expect("recv should succeed");
+
+            let ack_a = build_sd_subscribe_ack(
+                SHARED_ENDPOINT_REBOOT_SERVICE_A_ID,
+                0x0001,
+                ISOLATED_REBOOT_SERVICE_VERSION.0,
+                ISOLATED_REBOOT_EVENTGROUP_ID,
+                LONG_TTL,
+            );
+            sd_socket.send_to(&ack_a, subscribe_addr).await?;
+            tracing::info!("SD Host A: Sent SubscribeAck for service A");
+            let _ = sub_a_tx.send(()).await;
+
+            // Stay up for the entire test — no further offers
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok(())
+        }
+    });
+
+    // -----------------------------------------------------------------------
+    // RPC Host: SD for service B plus the single TCP listener serving A and B
+    // -----------------------------------------------------------------------
+    sim.host("rpc_host", move || {
+        let sub_a_rx = Arc::clone(&sub_a_rx);
+        async move {
+            let rpc_host_ip: Ipv4Addr = turmoil::lookup("rpc_host").to_string().parse().unwrap();
+            let multicast_addr: SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+            let (sub_b_ack_tx, sub_b_ack_rx) = tokio::sync::oneshot::channel::<()>();
+            let (reboot_sent_tx, reboot_sent_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let offer_b = move |session_id: u16, reboot_flag: bool| {
+                SdOfferBuilder::new(
+                    SHARED_ENDPOINT_REBOOT_SERVICE_B_ID,
+                    0x0001,
+                    rpc_host_ip,
+                    SHARED_ENDPOINT_REBOOT_RPC_PORT,
+                )
+                .version(
+                    ISOLATED_REBOOT_SERVICE_VERSION.0,
+                    ISOLATED_REBOOT_SERVICE_VERSION.1,
+                )
+                .tcp()
+                .ttl(LONG_TTL)
+                .session_id(session_id)
+                .reboot_flag(reboot_flag)
+                .build()
+            };
+
+            let sd_b = async move {
+                let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+                sd_socket.join_multicast_v4(
+                    "239.255.0.1".parse().unwrap(),
+                    "0.0.0.0".parse().unwrap(),
+                )?;
+
+                sd_socket.send_to(&offer_b(1, true), multicast_addr).await?;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                sd_socket
+                    .send_to(&offer_b(2, false), multicast_addr)
+                    .await?;
+                tracing::info!("RPC Host / SD-B: Sent offers for service B");
+
+                let mut buf = [0u8; 1500];
+                let subscribe_b_addr = tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        if let Ok((len, addr)) = sd_socket.recv_from(&mut buf).await {
+                            if let Some(hdr) = parse_header(&buf[..len]) {
+                                if hdr.service_id == SD_SERVICE_ID && hdr.method_id == SD_METHOD_ID
+                                {
+                                    if let Some(sd_msg) =
+                                        ParsedSdMessage::parse(&buf[SOMEIP_HEADER_SIZE..len])
+                                    {
+                                        if sd_msg.subscribe_entries().any(|sub| {
+                                            sub.service_id == SHARED_ENDPOINT_REBOOT_SERVICE_B_ID
+                                        }) {
+                                            return Ok::<_, std::io::Error>(addr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("Should receive Subscribe for service B")
+                .expect("recv should succeed");
+
+                let ack_b = build_sd_subscribe_ack(
+                    SHARED_ENDPOINT_REBOOT_SERVICE_B_ID,
+                    0x0001,
+                    ISOLATED_REBOOT_SERVICE_VERSION.0,
+                    ISOLATED_REBOOT_EVENTGROUP_ID,
+                    LONG_TTL,
+                );
+                sd_socket.send_to(&ack_b, subscribe_b_addr).await?;
+                tracing::info!("RPC Host / SD-B: Sent SubscribeAck for service B");
+                let _ = sub_b_ack_tx.send(());
+
+                // Wait, then reboot: session regresses to 1, reboot flag false → true
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                sd_socket.send_to(&offer_b(1, true), multicast_addr).await?;
+                tracing::info!("RPC Host / SD-B: Sent REBOOT offer (session=1, reboot=true)");
+                let _ = reboot_sent_tx.send(());
+
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                Ok::<_, std::io::Error>(())
+            };
+
+            let tcp_shared = async move {
+                let listener = turmoil::net::TcpListener::bind(format!(
+                    "0.0.0.0:{}",
+                    SHARED_ENDPOINT_REBOOT_RPC_PORT
+                ))
+                .await?;
+
+                // Exactly one connection is accepted: both subscriptions share it.
+                let (mut stream, client_addr) =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("Timeout waiting for the shared TCP connection")
+                        .expect("Accept failed for the shared TCP connection");
+                tracing::info!("RPC Host / TCP: Accepted shared connection from {client_addr}");
+
+                tokio::time::timeout(Duration::from_secs(5), sub_a_rx.lock().await.recv())
+                    .await
+                    .expect("Timeout waiting for service A subscription signal")
+                    .expect("sub_a channel closed");
+                let _ = sub_b_ack_rx.await;
+
+                stream.write_all(&magic_cookie_server()).await?;
+                stream
+                    .write_all(&build_notification(
+                        SHARED_ENDPOINT_REBOOT_SERVICE_A_ID,
+                        0x8001,
+                        0x0000,
+                        1,
+                        ISOLATED_REBOOT_SERVICE_VERSION.0,
+                        b"service_a_event_1",
+                    ))
+                    .await?;
+                stream
+                    .write_all(&build_notification(
+                        SHARED_ENDPOINT_REBOOT_SERVICE_B_ID,
+                        0x8001,
+                        0x0000,
+                        1,
+                        ISOLATED_REBOOT_SERVICE_VERSION.0,
+                        b"service_b_event",
+                    ))
+                    .await?;
+                tracing::info!("RPC Host / TCP: Sent events for A and B on the shared connection");
+
+                // Give the client time to process service B's reboot offer.
+                let _ = reboot_sent_rx.await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+
+                // Service A still uses this connection: the client must not close it.
+                let mut probe = [0u8; 1];
+                if let Ok(Ok(0) | Err(_)) =
+                    tokio::time::timeout(Duration::from_millis(500), stream.read(&mut probe)).await
+                {
+                    panic!(
+                        "RPC Host / TCP: client closed the TCP connection still shared with \
+                         service A after service B's SD peer rebooted"
+                    );
+                }
+
+                stream
+                    .write_all(&build_notification(
+                        SHARED_ENDPOINT_REBOOT_SERVICE_A_ID,
+                        0x8001,
+                        0x0000,
+                        2,
+                        ISOLATED_REBOOT_SERVICE_VERSION.0,
+                        b"service_a_event_2",
+                    ))
+                    .await?;
+                tracing::info!("RPC Host / TCP: Sent second event for A (after B's reboot)");
+
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<_, std::io::Error>(())
+            };
+
+            tokio::try_join!(sd_b, tcp_shared)?;
+            Ok(())
+        }
+    });
+
+    // -----------------------------------------------------------------------
+    // Client
+    // -----------------------------------------------------------------------
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let runtime = recentip::configure()
+            .sd_multicast_group(DEFAULT_SD_MULTICAST)
+            .sd_unicast(crate::helpers::unicast(turmoil::lookup("client")))
+            .magic_cookies(true)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy_a = tokio::time::timeout(
+            Duration::from_secs(8),
+            runtime.find(SHARED_ENDPOINT_REBOOT_SERVICE_A_ID),
+        )
+        .await
+        .expect("Discovery timeout for service A")
+        .expect("Service A should be found");
+        let proxy_b = tokio::time::timeout(
+            Duration::from_secs(8),
+            runtime.find(SHARED_ENDPOINT_REBOOT_SERVICE_B_ID),
+        )
+        .await
+        .expect("Discovery timeout for service B")
+        .expect("Service B should be found");
+
+        let mut subscription_a = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy_a.subscribe(EventgroupId::new(ISOLATED_REBOOT_EVENTGROUP_ID).unwrap()),
+        )
+        .await
+        .expect("Subscribe A timeout")
+        .expect("Subscribe A should succeed");
+        let mut subscription_b = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy_b.subscribe(EventgroupId::new(ISOLATED_REBOOT_EVENTGROUP_ID).unwrap()),
+        )
+        .await
+        .expect("Subscribe B timeout")
+        .expect("Subscribe B should succeed");
+
+        let event_a1 = tokio::time::timeout(Duration::from_secs(5), subscription_a.next())
+            .await
+            .expect("Event A1 should arrive in time")
+            .expect("Should receive event A1");
+        assert_eq!(event_a1.payload.as_ref(), b"service_a_event_1");
+        let event_b = tokio::time::timeout(Duration::from_secs(5), subscription_b.next())
+            .await
+            .expect("Event B should arrive in time")
+            .expect("Should receive event B");
+        assert_eq!(event_b.payload.as_ref(), b"service_b_event");
+
+        // Subscription B ends: its SD peer rebooted.
+        let terminated = tokio::time::timeout(Duration::from_secs(5), subscription_b.next())
+            .await
+            .expect("Subscription B should terminate within timeout after reboot");
+        assert!(
+            terminated.is_none(),
+            "Subscription B must return None after its SD peer rebooted"
+        );
+
+        // Subscription A keeps receiving events on the shared connection.
+        let event_a2 = tokio::time::timeout(Duration::from_secs(5), subscription_a.next())
+            .await
+            .expect("Event A2 should arrive — the shared TCP connection must survive B's reboot")
+            .expect("Subscription A must still be alive after B's SD peer rebooted");
+        assert_eq!(event_a2.payload.as_ref(), b"service_a_event_2");
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
