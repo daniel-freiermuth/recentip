@@ -87,17 +87,17 @@ impl ServiceKey {
         }
     }
 
-    /// Check if this key matches another key (supports wildcards on both sides)
+    /// Check if `other` (a concrete, offered key) satisfies `self` (a find pattern).
+    /// Wildcards apply on the `self` side only:
     /// - `instance_id` 0xFFFF matches any instance
     /// - `major_version` 0xFF matches any version
+    ///
+    /// 0xFFFF / 0xFF in `other` are compared literally: they are reserved values
+    /// (`feat_req_someip_579`) that never name an offered service instance.
     pub(crate) const fn matches(self, other: Self) -> bool {
         self.service_id == other.service_id
-            && (self.instance_id == 0xFFFF
-                || self.instance_id == other.instance_id
-                || other.instance_id == 0xFFFF)
-            && (self.major_version == 0xFF
-                || self.major_version == other.major_version
-                || other.major_version == 0xFF)
+            && (self.instance_id == 0xFFFF || self.instance_id == other.instance_id)
+            && (self.major_version == 0xFF || self.major_version == other.major_version)
     }
 }
 
@@ -1815,5 +1815,32 @@ mod tests {
             tcp_rx.try_recv().is_err(),
             "TCP subscriber must not receive UDP event"
         );
+    }
+
+    /// feat_req_someip_579: 0xFFFF (instance) / 0xFF (major) are wildcards only
+    /// in the find pattern (`self`); in the offered key (`other`) they are literal.
+    #[test]
+    fn service_key_matches_wildcards_only_on_find_side() {
+        let key = |instance_id, major_version| ServiceKey {
+            service_id: 0x1234,
+            instance_id,
+            major_version,
+        };
+        let specific = key(0x0001, 2);
+        let wildcard = key(0xFFFF, 0xFF);
+
+        assert!(specific.matches(specific));
+        assert!(wildcard.matches(specific));
+        assert!(key(0xFFFF, 2).matches(specific));
+        assert!(key(0x0001, 0xFF).matches(specific));
+        assert!(!specific.matches(wildcard));
+        assert!(!specific.matches(key(0xFFFF, 2)));
+        assert!(!specific.matches(key(0x0001, 0xFF)));
+        assert!(!specific.matches(key(0x0002, 2)));
+        assert!(!specific.matches(key(0x0001, 3)));
+        assert!(!wildcard.matches(ServiceKey {
+            service_id: 0x4321,
+            ..specific
+        }));
     }
 }
