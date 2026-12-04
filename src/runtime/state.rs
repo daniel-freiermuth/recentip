@@ -1159,9 +1159,9 @@ mod tests {
         }
     }
 
-    /// The auto-port counter starts one above the SD port and must follow the
-    /// same wrap rule as the auto-port scan in `server.rs`: u16::MAX → 1,
-    /// never 0 (and never overflow).
+    /// The auto-port counter starts one above the SD port and must never be 0
+    /// (and never overflow): with sd_port u16::MAX it falls back to 1, which
+    /// the auto-port scan in `server.rs` raises to its first unprivileged port.
     #[test_log::test]
     fn next_server_rpc_port_wraps_to_1_when_sd_port_is_max() {
         let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, u16::MAX);
