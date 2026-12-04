@@ -528,8 +528,6 @@ pub struct RuntimeState {
     /// Server-side subscribers (clients subscribed to our offered services)
     /// Each subscription includes TTL expiration for cleanup per `feat_req_someipsd_445`
     pub(crate) server_subscribers: HashMap<SubscriberKey, Vec<ServerSubscription>>,
-    /// Static event listeners (client-side, no SD)
-    pub(crate) static_listeners: HashMap<SubscriberKey, mpsc::Sender<crate::Event>>,
     /// Pending RPC calls waiting for responses
     pub(crate) pending_calls: HashMap<CallKey, PendingCall>,
     /// Pending subscriptions waiting for ACK/NACK (single eventgroup subscriptions)
@@ -621,7 +619,6 @@ impl RuntimeState {
             discovered: Arc::new(DashMap::new()),
             subscriptions: HashMap::new(),
             server_subscribers: HashMap::new(),
-            static_listeners: HashMap::new(),
             pending_calls: HashMap::new(),
             pending_subscriptions: HashMap::new(),
             multi_eventgroup_subscriptions: HashMap::new(),
