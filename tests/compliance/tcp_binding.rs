@@ -993,6 +993,93 @@ fn client_closes_tcp_connection_on_length_below_header_size() {
     sim.run().unwrap();
 }
 
+/// feat_req_someip_679: The TCP connection shall be closed by the client when
+/// all services using it are not available anymore (stopped or timed out).
+///
+/// The wire server offers once with a short TTL and never renews it. After the
+/// offer times out, the client must close the TCP connection it opened for the
+/// service, while the client runtime itself keeps running.
+#[test_log::test]
+fn client_closes_tcp_connection_when_service_offer_times_out() {
+    use crate::wire_format::helpers::SOMEIP_HEADER_SIZE;
+    use tokio::io::AsyncReadExt;
+
+    covers!(feat_req_someip_679);
+
+    const TCP_PORT: u16 = 30511;
+    const OFFER_TTL_SECS: u32 = 2;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("lib_client", || async {
+        let runtime = recentip::configure()
+            .sd_multicast_group(DEFAULT_SD_MULTICAST)
+            .sd_unicast(crate::helpers::unicast(turmoil::lookup("lib_client")))
+            .preferred_transport(Transport::Tcp)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy = runtime
+            .find(TEST_SERVICE_ID)
+            .instance(InstanceId::Id(0x0001))
+            .await
+            .expect("Service available");
+
+        // Opens the pooled TCP connection to the offered endpoint.
+        proxy
+            .fire_and_forget(MethodId::new(0x0001).unwrap(), b"ping")
+            .await
+            .expect("fire_and_forget");
+
+        // Keep the runtime (and the proxy) alive: the connection must be closed
+        // because the offer timed out, not because the client shut down.
+        std::future::pending::<()>().await;
+        Ok(())
+    });
+
+    sim.client("wire_server", async {
+        let my_ip: std::net::Ipv4Addr = turmoil::lookup("wire_server").to_string().parse().unwrap();
+        let sd_multicast: std::net::SocketAddr = "239.255.0.1:30490".parse().unwrap();
+
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        let tcp_listener = turmoil::net::TcpListener::bind(format!("0.0.0.0:{TCP_PORT}")).await?;
+
+        let offer = SdOfferBuilder::new(TEST_SERVICE_ID, 0x0001, my_ip, TCP_PORT)
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .tcp()
+            .ttl(OFFER_TTL_SECS)
+            .reboot_flag(true)
+            .build();
+        let mut stream = loop {
+            sd_socket.send_to(&offer, sd_multicast).await?;
+            if let Ok(accepted) =
+                tokio::time::timeout(Duration::from_millis(200), tcp_listener.accept()).await
+            {
+                break accepted?.0;
+            }
+        };
+
+        // The fire-and-forget request proves the connection is in use.
+        let mut request = [0u8; SOMEIP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut request))
+            .await
+            .expect("client request")?;
+
+        // No further offers: the service times out after OFFER_TTL_SECS.
+        assert!(
+            peer_closes(&mut stream, Duration::from_secs(10)).await,
+            "client must close its TCP connection once the only service using it timed out"
+        );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 // ============================================================================
 // Wire Format Consistency (TCP vs UDP)
 // ============================================================================
