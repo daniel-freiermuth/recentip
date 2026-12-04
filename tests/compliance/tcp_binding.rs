@@ -993,6 +993,260 @@ fn client_closes_tcp_connection_on_length_below_header_size() {
     sim.run().unwrap();
 }
 
+/// Largest SOME/IP message (header and payload) recentIP accepts over TCP.
+const MAX_TCP_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+
+/// Start a runtime on `host` that prefers TCP.
+async fn start_tcp_runtime(
+    host: &str,
+) -> recentip::SomeIp<turmoil::net::UdpSocket, turmoil::net::TcpStream, turmoil::net::TcpListener> {
+    crate::helpers::turmoil_builder(host)
+        .preferred_transport(Transport::Tcp)
+        .start_turmoil()
+        .await
+        .unwrap()
+}
+
+/// A receiver closes a TCP connection whose Length announces more than
+/// [`MAX_TCP_MESSAGE_SIZE`], so the sender must refuse such a request itself:
+/// the call fails at once instead of tearing down the shared connection and
+/// waiting forever for a response. A message of exactly the maximum size still
+/// goes through, and the connection keeps serving later calls.
+#[test_log::test]
+fn tcp_request_over_maximum_message_size_fails_without_closing_connection() {
+    use crate::wire_format::helpers::SOMEIP_HEADER_SIZE;
+    use std::sync::{Arc, Mutex};
+
+    let largest_payload = MAX_TCP_MESSAGE_SIZE - SOMEIP_HEADER_SIZE;
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let received_by_server = Arc::clone(&received);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .build();
+
+    sim.host("server", move || {
+        let received = Arc::clone(&received_by_server);
+        async move {
+            let runtime = start_tcp_runtime("server").await;
+            let mut offering = runtime
+                .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+                .tcp()
+                .start()
+                .await
+                .unwrap();
+
+            while let Some(event) = offering.next().await {
+                match event {
+                    ServiceEvent::Call {
+                        payload, responder, ..
+                    } => {
+                        received.lock().unwrap().push(payload.len());
+                        responder.reply(b"pong").unwrap();
+                    }
+                    ServiceEvent::FireForget { payload, .. } => {
+                        received.lock().unwrap().push(payload.len());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    });
+
+    sim.client("client", async move {
+        let runtime = start_tcp_runtime("client").await;
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("discovery")
+        .expect("service available");
+        let method = MethodId::new(0x0001).unwrap();
+
+        let largest = vec![0u8; largest_payload];
+        let response = tokio::time::timeout(Duration::from_secs(10), proxy.call(method, &largest))
+            .await
+            .expect("a request of exactly the maximum size is answered")
+            .expect("a request of exactly the maximum size succeeds");
+        assert!(response.is_ok());
+
+        let oversized = vec![0u8; largest_payload + 1];
+        let result = tokio::time::timeout(Duration::from_secs(5), proxy.call(method, &oversized))
+            .await
+            .expect("an oversized TCP request must fail at once, not hang");
+        assert!(result.is_err(), "oversized TCP request must be refused");
+        assert!(
+            proxy.fire_and_forget(method, &oversized).await.is_err(),
+            "oversized TCP fire-and-forget must be refused"
+        );
+
+        let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method, b"ping"))
+            .await
+            .expect("the connection keeps serving calls")
+            .expect("call after the refused request succeeds");
+        assert_eq!(response.payload.as_ref(), b"pong");
+        Ok(())
+    });
+
+    sim.run().unwrap();
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec![largest_payload, 4],
+        "server sees the maximum-size request and the later ping, never the oversized ones"
+    );
+}
+
+/// Server-side counterpart of
+/// [`tcp_request_over_maximum_message_size_fails_without_closing_connection`]:
+/// a reply too large for TCP is answered with `E_NOT_OK` instead, so the caller
+/// gets a response and the connection survives. A reply of exactly the
+/// maximum size is delivered unchanged.
+#[test_log::test]
+fn tcp_response_over_maximum_message_size_becomes_not_ok() {
+    use crate::wire_format::helpers::SOMEIP_HEADER_SIZE;
+
+    let largest_payload = MAX_TCP_MESSAGE_SIZE - SOMEIP_HEADER_SIZE;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .build();
+
+    sim.host("server", move || async move {
+        let runtime = start_tcp_runtime("server").await;
+        let mut offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .tcp()
+            .start()
+            .await
+            .unwrap();
+
+        while let Some(event) = offering.next().await {
+            if let ServiceEvent::Call {
+                payload, responder, ..
+            } = event
+            {
+                let reply = match payload.as_ref() {
+                    b"largest" => vec![0u8; largest_payload],
+                    b"oversized" => vec![0u8; largest_payload + 1],
+                    _ => b"pong".to_vec(),
+                };
+                responder.reply(&reply).unwrap();
+            }
+        }
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        let runtime = start_tcp_runtime("client").await;
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("discovery")
+        .expect("service available");
+        let method = MethodId::new(0x0001).unwrap();
+
+        let response =
+            tokio::time::timeout(Duration::from_secs(10), proxy.call(method, b"largest"))
+                .await
+                .expect("a reply of exactly the maximum size arrives")
+                .expect("call succeeds");
+        assert!(response.is_ok());
+        assert_eq!(response.payload.len(), largest_payload);
+
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), proxy.call(method, b"oversized"))
+                .await
+                .expect("an oversized TCP reply must not leave the call hanging")
+                .expect("call returns the substituted error response");
+        assert_eq!(response.return_code, ReturnCode::NotOk);
+        assert!(response.payload.is_empty());
+
+        let response = tokio::time::timeout(Duration::from_secs(5), proxy.call(method, b"ping"))
+            .await
+            .expect("the connection keeps serving calls")
+            .expect("call after the refused reply succeeds");
+        assert_eq!(response.payload.as_ref(), b"pong");
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// An event too large for TCP is dropped by the sending server instead of
+/// making the subscriber close the connection: the next event still arrives.
+#[test_log::test]
+fn tcp_event_over_maximum_message_size_is_dropped_without_closing_connection() {
+    use crate::wire_format::helpers::SOMEIP_HEADER_SIZE;
+
+    let oversized_payload = MAX_TCP_MESSAGE_SIZE - SOMEIP_HEADER_SIZE + 1;
+    let eventgroup = EventgroupId::new(0x0001).unwrap();
+    let event_id = EventId::new(0x8001).unwrap();
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .build();
+
+    sim.host("server", move || async move {
+        let runtime = start_tcp_runtime("server").await;
+        let mut offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .tcp()
+            .start()
+            .await
+            .unwrap();
+        let event = offering
+            .event(event_id)
+            .eventgroup(eventgroup)
+            .create()
+            .await
+            .unwrap();
+
+        crate::helpers::wait_for_subscription(&mut offering)
+            .await
+            .expect("client subscribes");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        event.notify(&vec![0u8; oversized_payload]).await.unwrap();
+        event.notify(b"after").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        let runtime = start_tcp_runtime("client").await;
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("discovery")
+        .expect("service available");
+        let mut subscription = proxy.subscribe(eventgroup).await.unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .expect("the event after the oversized one arrives")
+            .expect("subscription open");
+        assert_eq!(event.payload.as_ref(), b"after");
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 // ============================================================================
 // Wire Format Consistency (TCP vs UDP)
 // ============================================================================

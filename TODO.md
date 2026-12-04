@@ -92,8 +92,9 @@ Items not yet scheduled:
 - Configuration validation tests
 - vsomeip interoperability testing
 - Conditional subscription acceptance (application-controlled ACK/NACK)
-- **TCP receive-buffer bound** - `next_tcp_frame` (`src/tcp.rs`) waits indefinitely for a frame whose Length field is huge (up to `u32::MAX`); a peer can grow a per-connection `BytesMut` without limit. Needs a decided max message size (config option, interplay with SOME/IP-TP) before rejecting oversized frames
+- **Configurable TCP max message size** - TCP messages are capped at the fixed `MAX_TCP_MESSAGE_SIZE` of 10 MiB (vsomeip's default) in both directions (`src/tcp.rs`): `next_tcp_frame` closes the connection on a larger Length; on send, `Proxy::call`/`fire_and_forget` fail, oversized events are dropped and oversized replies become `E_NOT_OK`. Expose it as a `SomeIpBuilder` option for deployments that send larger messages over TCP
 - **TCP handlers keep reading after `msg_tx` closes** - in `handle_client_tcp_connection` / `handle_tcp_connection`, a failed `msg_tx.send` only breaks the framing loop, not the connection loop, despite logging "stopping"
+- **Pending calls outlive their TCP connection** - when a TCP connection closes (`TcpConnectionPool::handle_cleanup`, `src/tcp.rs`), `pending_calls` (`src/runtime/client.rs`) for it are never failed and `Proxy::call` has no timeout, so the caller waits forever
 - TTL expiry vs reboot-triggered cancellation test
 - FindService → OfferService session continuity test
 - TCP eventgroup isolation when an RPC connection exists first: every subsequent TCP subscription to that server reuses the RPC connection (conn_key 0), so events of different eventgroups of the same service are delivered to all of those subscribers (subscribe-first order keeps per-eventgroup connections)
