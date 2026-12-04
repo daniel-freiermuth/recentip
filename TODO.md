@@ -124,6 +124,10 @@ Items not yet scheduled:
 - The library has no call timeout: a TCP response never sent by a server (or a UDP response lost) leaves `proxy.call()` waiting forever. TCP requests that cannot be sent now fail their call (`client::fail_unsent_call`); UDP send failures still only log
 - After a TCP connection to a subscriber closes (reboot-triggered close, peer FIN/RST), nothing re-establishes the subscription: the client does not resubscribe, and the server accepts offer-triggered renewals for the old endpoint without checking that a TCP connection exists (`src/runtime/sd.rs` renew path), so the subscription never expires, never gets an event again, and every notify logs `No TCP connection for peer` (`src/tcp.rs`) at warn level. Spec path: NACK such a Subscribe, client restarts the TCP connection on NACK (feat_req_someipsd_869)
 - Two concurrent `find()` calls with the same criteria: `handle_find` (`src/runtime/client.rs`) inserts into `find_requests` keyed by the search key, so the second insert drops the first request's `notify` sender and the first `find()` returns `NotAvailable`. Keep a list of waiters per key and notify all of them
+- CI follow-ups (GitHub Actions is the only CI since `.gitlab-ci.yml` was deleted):
+  - SonarCloud: project `BImpobhYF2_recentip` is still bound to the GitLab mirror (last analysis 2026-03-20). Either rebind it to GitHub and add `SonarSource/sonarqube-scan-action` with a `SONAR_TOKEN` secret, or delete `sonar-project.properties`
+  - `mutation-full.yml` shard count (16) is sized from local timings; check the first weekly run's per-shard durations against `timeout-minutes: 350` and adjust
+  - The `docs` job builds with `--features turmoil` like docs.rs. Without it (`default = []`), rustdoc reports broken links to `start_turmoil` at `src/builder.rs:71` and `:510`; gate those links on the feature (`#[cfg_attr(feature = "turmoil", doc = ...)]`) or leave `cargo doc` without the feature unsupported
 
 ---
 

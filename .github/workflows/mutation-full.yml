@@ -1,0 +1,53 @@
+# Full mutation testing over the whole crate (weekly + manual).
+#
+# Configuration lives in .cargo/mutants.toml (nextest runner, timeouts, cap_lints,
+# skip_calls). PRs get the fast diff-only variant in ci.yml (mutation-test-diff).
+#
+# Sizing: `cargo mutants --list` reports 946 mutants (2026-12). Locally (12 cores) one
+# mutant costs ~50 s build + ~50 s test; GitHub-hosted runners have 4 vCPUs and cap a
+# job at 6 h. The run is therefore split into 16 round-robin shards (~59 mutants each)
+# so every shard stays well below the cap. Raise the shard count if shards approach
+# timeout-minutes as the crate grows.
+
+name: Mutation Test (full)
+
+on:
+  schedule:
+    - cron: "0 2 * * 0" # Sundays 02:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-full
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: Mutants (shard ${{ matrix.shard }}/16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,nextest
+      - name: Run mutation tests (shard ${{ matrix.shard }}/16)
+        run: cargo mutants --in-place --shard ${{ matrix.shard }}/16 --sharding round-robin -vV
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-full-shard-${{ matrix.shard }}
+          path: mutants.out/
