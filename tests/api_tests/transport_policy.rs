@@ -2400,7 +2400,10 @@ fn offer_succeeds_when_auto_port_is_preoccupied() {
         // The wrap must land on the first unprivileged port, never on a
         // privileged one: port 1 stays free, port 1024 is held by the offer.
         let port_1 = turmoil::net::UdpSocket::bind("0.0.0.0:1").await;
-        assert!(port_1.is_ok(), "auto-port wrap must not bind privileged port 1");
+        assert!(
+            port_1.is_ok(),
+            "auto-port wrap must not bind privileged port 1"
+        );
         let port_1024 = turmoil::net::UdpSocket::bind("0.0.0.0:1024").await;
         assert!(
             port_1024.is_err(),
