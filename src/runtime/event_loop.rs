@@ -19,7 +19,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 
-use crate::config::{RuntimeConfig, Transport};
+use crate::config::{PortSpec, RuntimeConfig, Transport};
 use crate::error::{Error, Result};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
 use crate::runtime::ServiceAvailability;
@@ -377,8 +377,17 @@ pub async fn runtime_task<U: UdpSocket, T: TcpStream, L: TcpListener<Stream = T>
 
                             // Allocate conn_key inside the event loop so concurrent Subscribe
                             // commands for the same service always get distinct slots, even when
-                            // their tasks haven't committed state yet.
-                            let conn_key = state.allocate_tcp_conn_key(service_key);
+                            // their tasks haven't committed state yet. The connection a slot
+                            // holds is reused as is, so a fixed port picks the slot by port.
+                            let conn_key = match local_port {
+                                PortSpec::Fixed(port) => state.allocate_tcp_conn_key_for_port(
+                                    service_key,
+                                    remote_endpoint,
+                                    port,
+                                    &tcp_pool.connection_slots(remote_endpoint),
+                                ),
+                                PortSpec::Any => state.allocate_tcp_conn_key(service_key),
+                            };
 
                             tokio::spawn(async move {
                                 handle_subscribe_tcp::<T>(

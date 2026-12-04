@@ -393,6 +393,10 @@ pub struct ClientSubscription {
     /// The connection key used for TCP subscriptions (0 = shared connection, >0 = dedicated)
     /// Used for routing: events from `conn_key=0` only go to subscriptions with `conn_key=0`
     pub(crate) tcp_conn_key: u64,
+    /// Server TCP endpoint of the pooled connection carrying this subscription's
+    /// events (`None` for UDP). Together with `tcp_conn_key` it is that
+    /// connection's pool key.
+    pub(crate) tcp_server_endpoint: Option<SocketAddrV4>,
     // pub(crate) sd_endpoint: SocketAddr,
 }
 
@@ -577,6 +581,12 @@ pub struct RuntimeState {
     /// The task removes the key from this set inside its `apply_state` closure (on
     /// success) or in the `Failed` branch (on error).
     pub(crate) pending_tcp_conn_keys: HashMap<ServiceKey, HashSet<u64>>,
+    /// Server endpoint and fixed local port of each in-flight fixed-port TCP
+    /// Subscribe, keyed by its service and `conn_key`. Its connection is not in
+    /// the pool yet, so a concurrent Subscribe of another service to the same
+    /// server from the same port learns from here to share that slot.
+    /// Cleared together with `pending_tcp_conn_keys`.
+    pending_fixed_port_tcp_slots: HashMap<(ServiceKey, u64), (SocketAddrV4, u16)>,
 }
 
 impl RuntimeState {
@@ -623,6 +633,7 @@ impl RuntimeState {
             dedicated_subscription_sockets: HashMap::new(),
             server_udp_rpc_sockets: HashMap::new(),
             pending_tcp_conn_keys: HashMap::new(),
+            pending_fixed_port_tcp_slots: HashMap::new(),
         }
     }
 
@@ -684,24 +695,83 @@ impl RuntimeState {
     /// in-flight keys (in `self.pending_tcp_conn_keys`) so that concurrent Subscribe
     /// commands can never pick the same slot.
     pub(crate) fn allocate_tcp_conn_key(&mut self, service_key: ServiceKey) -> u64 {
-        let committed: HashSet<u64> = self
-            .subscriptions
-            .get(&service_key)
-            .map_or_else(HashSet::new, |subs| {
-                subs.iter().map(|s| s.tcp_conn_key).collect()
-            });
-        let pending = self.pending_tcp_conn_keys.entry(service_key).or_default();
+        let taken = self.tcp_conn_keys_of(service_key);
 
         // Start from 1, not 0. The value 0 is used as a sentinel in tcp_rpc_rx
         // (server-path messages pass subscription_id = 0). Starting from 1 ensures
         // no subscription ever gets conn_key == 0, preventing accidental delivery of
         // server-path notifications to the first TCP subscription.
-        let mut slot = 1u64;
-        while committed.contains(&slot) || pending.contains(&slot) {
-            slot += 1;
-        }
-        pending.insert(slot);
+        let slot = smallest_free_tcp_slot(&taken);
+        self.pending_tcp_conn_keys
+            .entry(service_key)
+            .or_default()
+            .insert(slot);
         slot
+    }
+
+    /// Allocate and reserve a TCP `conn_key` for a subscription of `service_key`
+    /// to `server` that requires local port `port`.
+    ///
+    /// `slots` lists the pool's connections to `server` with their local ports
+    /// ([`TcpConnectionPool::connection_slots`](crate::tcp::TcpConnectionPool::connection_slots)).
+    /// The pool hands out whatever connection a slot holds, so this picks a free
+    /// slot whose connection is bound to `port` (an unused connection a dropped
+    /// subscription left, or one shared with another service), or that another
+    /// service's in-flight Subscribe is connecting to `server` from `port`,
+    /// else the smallest free slot that holds no connection and no other
+    /// subscription may claim. Existing connections are never closed: one may
+    /// still carry method calls, and connecting again from a port an open
+    /// connection holds fails with `AddrNotAvailable`.
+    pub(crate) fn allocate_tcp_conn_key_for_port(
+        &mut self,
+        service_key: ServiceKey,
+        server: SocketAddrV4,
+        port: u16,
+        slots: &[(u64, Option<u16>)],
+    ) -> u64 {
+        let taken = self.tcp_conn_keys_of(service_key);
+        let in_flight_to_port = self
+            .pending_fixed_port_tcp_slots
+            .iter()
+            .filter(|&(&(other, _), &bound)| other != service_key && bound == (server, port))
+            .map(|(&(_, slot), _)| slot);
+        let bound_to_port = slots
+            .iter()
+            .filter(|&&(_, bound)| bound == Some(port))
+            .map(|&(slot, _)| slot)
+            .chain(in_flight_to_port)
+            .filter(|&slot| slot != 0 && !taken.contains(&slot))
+            .min();
+        let slot = bound_to_port.unwrap_or_else(|| {
+            let mut claimed = taken;
+            claimed.extend(slots.iter().map(|&(slot, _)| slot));
+            claimed.extend(self.tcp_slots_claimed_by_others(server, service_key));
+            smallest_free_tcp_slot(&claimed)
+        });
+        self.pending_tcp_conn_keys
+            .entry(service_key)
+            .or_default()
+            .insert(slot);
+        self.pending_fixed_port_tcp_slots
+            .insert((service_key, slot), (server, port));
+        slot
+    }
+
+    /// TCP `conn_key`s of `service_key`'s committed and in-flight subscriptions.
+    fn tcp_conn_keys_of(&self, service_key: ServiceKey) -> HashSet<u64> {
+        let committed = self
+            .subscriptions
+            .get(&service_key)
+            .into_iter()
+            .flatten()
+            .map(|s| s.tcp_conn_key);
+        let pending = self
+            .pending_tcp_conn_keys
+            .get(&service_key)
+            .into_iter()
+            .flatten()
+            .copied();
+        committed.chain(pending).collect()
     }
 
     /// Release a previously-allocated `conn_key` from the pending set.
@@ -713,6 +783,35 @@ impl RuntimeState {
         if let Some(pending) = self.pending_tcp_conn_keys.get_mut(&service_key) {
             pending.remove(&conn_key);
         }
+        self.pending_fixed_port_tcp_slots
+            .remove(&(service_key, conn_key));
+    }
+
+    /// `conn_key`s whose pooled connection to `server` a subscription other than
+    /// the one `subscriber` is setting up may use.
+    ///
+    /// Subscriptions of every service count: services offered on the same server
+    /// endpoint get the same `conn_key` slots and share those connections. An
+    /// in-flight Subscribe of another service counts too, since its task may
+    /// already have been handed its slot's connection (pending keys do not
+    /// record the server, so they count for every server).
+    fn tcp_slots_claimed_by_others(
+        &self,
+        server: SocketAddrV4,
+        subscriber: ServiceKey,
+    ) -> impl Iterator<Item = u64> {
+        let committed = self
+            .subscriptions
+            .values()
+            .flatten()
+            .filter(move |sub| sub.tcp_server_endpoint == Some(server))
+            .map(|sub| sub.tcp_conn_key);
+        let in_flight = self
+            .pending_tcp_conn_keys
+            .iter()
+            .filter(move |&(&service_key, _)| service_key != subscriber)
+            .flat_map(|(_, pending)| pending.iter().copied());
+        committed.chain(in_flight)
     }
 
     /// Get next session ID for multicast SD messages
@@ -891,6 +990,7 @@ impl RuntimeState {
         endpoint: SocketAddrV4,
         has_dedicated_socket: bool,
         tcp_conn_key: u64,
+        tcp_server_endpoint: Option<SocketAddrV4>,
         transport: Transport,
     ) -> Vec<u16> {
         // 1. Push ClientSubscription entries
@@ -903,6 +1003,7 @@ impl RuntimeState {
                 local_endpoint: endpoint,
                 has_dedicated_socket,
                 tcp_conn_key,
+                tcp_server_endpoint,
                 transport,
             });
         }
@@ -954,6 +1055,17 @@ impl RuntimeState {
 
         eventgroups_to_subscribe
     }
+}
+
+/// Smallest TCP `conn_key` slot from 1 up that is not in `claimed`.
+///
+/// `n` claimed slots leave at least one of `1..=n + 1` free, so the search is
+/// bounded by the size of `claimed`.
+fn smallest_free_tcp_slot(claimed: &HashSet<u64>) -> u64 {
+    let last = claimed.len() as u64 + 1;
+    (1..last)
+        .find(|slot| !claimed.contains(slot))
+        .unwrap_or(last)
 }
 
 // ============================================================================
@@ -1185,6 +1297,7 @@ mod tests {
             "127.0.0.1:40000".parse().unwrap(),
             false,
             0,
+            None,
             Transport::Udp,
         );
         response_rx
@@ -1242,6 +1355,7 @@ mod tests {
             endpoint,
             has_dedicated_socket,
             0,
+            None,
             Transport::Udp,
         );
         response_rx
@@ -1428,6 +1542,136 @@ mod tests {
         );
     }
 
+    /// A second service offered on the same server TCP endpoint as [`SUB_KEY`].
+    const OTHER_KEY: ServiceKey = ServiceKey {
+        service_id: 0x5678,
+        ..SUB_KEY
+    };
+
+    /// Server TCP endpoint of the pooled connections in the TCP slot tests.
+    fn tcp_server() -> SocketAddrV4 {
+        "127.0.0.1:30509".parse().unwrap()
+    }
+
+    /// Record a TCP subscription of `key` riding the pooled connection
+    /// `(tcp_server(), conn_key)`.
+    fn record_tcp(state: &mut RuntimeState, key: ServiceKey, subscription_id: u64, conn_key: u64) {
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (response_tx, _response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            key,
+            subscription_id,
+            &[0x0010],
+            &events_tx,
+            response_tx,
+            "127.0.0.1:40000".parse().unwrap(),
+            false,
+            conn_key,
+            Some(tcp_server()),
+            Transport::Tcp,
+        );
+    }
+
+    const PORT_P: u16 = 19910;
+    const PORT_Q: u16 = 19911;
+
+    /// A fixed-port subscription gets the slot whose connection is already
+    /// bound to its port, whichever slot that is, whether the connection was
+    /// left by a dropped subscription or is shared with another service.
+    #[test_log::test]
+    fn fixed_port_slot_reuses_connection_bound_to_port() {
+        let slots = [(1, Some(PORT_P)), (2, Some(PORT_Q))];
+        let mut state = test_state();
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(SUB_KEY, tcp_server(), PORT_Q, &slots),
+            2
+        );
+
+        let mut state = test_state();
+        record_tcp(&mut state, OTHER_KEY, 8, 1);
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(SUB_KEY, tcp_server(), PORT_P, &slots),
+            1
+        );
+    }
+
+    /// Without a connection bound to its port, a fixed-port subscription gets a
+    /// slot that holds no connection and that no other subscription may claim:
+    /// not one holding a connection from another port, not another service's
+    /// committed or in-flight slot on that server.
+    #[test_log::test]
+    fn fixed_port_slot_avoids_connections_from_other_ports_and_claimed_slots() {
+        let mut state = test_state();
+        record_tcp(&mut state, OTHER_KEY, 8, 2);
+        state
+            .pending_tcp_conn_keys
+            .entry(OTHER_KEY)
+            .or_default()
+            .insert(3);
+
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(
+                SUB_KEY,
+                tcp_server(),
+                PORT_Q,
+                &[(1, Some(PORT_P))]
+            ),
+            4
+        );
+    }
+
+    /// Another service's in-flight Subscribe to the same server from the same
+    /// fixed port opens the connection this subscription needs, before that
+    /// connection shows up in the pool: share its slot, as services on one
+    /// server endpoint share connections. An in-flight Subscribe from another
+    /// port or to another server is not shared.
+    #[test_log::test]
+    fn fixed_port_slot_shares_other_service_in_flight_slot_for_same_port() {
+        let mut state = test_state();
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(OTHER_KEY, tcp_server(), PORT_P, &[]),
+            1
+        );
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(SUB_KEY, tcp_server(), PORT_P, &[]),
+            1
+        );
+
+        let mut state = test_state();
+        let other_server: SocketAddrV4 = "127.0.0.2:30509".parse().unwrap();
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(OTHER_KEY, other_server, PORT_P, &[]),
+            1
+        );
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(OTHER_KEY, tcp_server(), PORT_Q, &[]),
+            2
+        );
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(SUB_KEY, tcp_server(), PORT_P, &[]),
+            3
+        );
+    }
+
+    /// A subscription's own live connection bound to the port is not shared
+    /// with a second subscription of the same service; that one gets a fresh
+    /// slot (and its connect then reports the port conflict).
+    #[test_log::test]
+    fn fixed_port_slot_never_reuses_own_service_slot() {
+        let mut state = test_state();
+        record_tcp(&mut state, SUB_KEY, 7, 1);
+
+        assert_eq!(
+            state.allocate_tcp_conn_key_for_port(
+                SUB_KEY,
+                tcp_server(),
+                PORT_Q,
+                &[(1, Some(PORT_Q))]
+            ),
+            2
+        );
+    }
+
     // ------------------------------------------------------------------------
     // Reboot detection state machine (feat_req_someipsd_764 / _871 / _872)
     // ------------------------------------------------------------------------
@@ -1601,6 +1845,7 @@ mod tests {
             state.client_rpc_endpoint,
             false,
             0,
+            None,
             Transport::Udp,
         );
 
@@ -1648,6 +1893,7 @@ mod tests {
             "127.0.0.1:40000".parse().unwrap(),
             false,
             conn_key,
+            Some(server),
             Transport::Tcp,
         );
 
@@ -1688,6 +1934,7 @@ mod tests {
                 state.client_rpc_endpoint,
                 false,
                 0,
+                None,
                 Transport::Udp,
             );
         }
@@ -1736,6 +1983,7 @@ mod tests {
             local,
             false,
             0,
+            None,
             Transport::Udp,
         );
         let (response_tx, _) = oneshot::channel();
@@ -1748,6 +1996,7 @@ mod tests {
             local,
             false,
             0,
+            Some(tcp),
             Transport::Tcp,
         );
 

@@ -1912,6 +1912,94 @@ fn tcp_connection_closed_on_client_shutdown() {
     );
 }
 
+/// A method call in flight on the TCP connection a dropped subscription left
+/// behind must still get its response when a fixed-port subscription follows.
+///
+/// The client RPC path sends over any established connection to the server,
+/// so the call rides the dropped subscription's connection. Turmoil ignores
+/// the fixed client port, so that connection is not bound to the requested
+/// port. The runtime must not tear it down for the new subscription.
+#[test_log::test]
+fn tcp_call_in_flight_survives_fixed_port_resubscribe() {
+    use recentip::config::{TransportPolicy, TransportPreference};
+
+    const CLIENT_PORT: u16 = 30600;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let mut offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .tcp()
+            .start()
+            .await
+            .unwrap();
+
+        while let Some(event) = offering.next().await {
+            if let ServiceEvent::Call { responder, .. } = event {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    responder.reply(b"ok").unwrap();
+                });
+            }
+        }
+        Ok(())
+    });
+
+    sim.client("client", async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("Discovery timeout")
+        .expect("Service available")
+        .with_transport_policy(TransportPolicy::new(vec![
+            TransportPreference::tcp().with_port(CLIENT_PORT),
+        ]));
+        let eventgroup = EventgroupId::new(0x0001).unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+            .await
+            .expect("Subscribe timeout")
+            .expect("Subscribe should succeed");
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let call = tokio::spawn({
+            let proxy = proxy.clone();
+            async move { proxy.call(MethodId::new(0x0001).unwrap(), b"request").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let _second = tokio::time::timeout(Duration::from_secs(5), proxy.subscribe(eventgroup))
+            .await
+            .expect("Subscribe timeout")
+            .expect("Subscribe should succeed");
+
+        let response = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("method call in flight must not hang after the re-subscribe")
+            .expect("call task")
+            .expect("method call should succeed");
+        assert_eq!(response.return_code, ReturnCode::Ok);
+
+        runtime.shutdown().await;
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 // ============================================================================
 // Reboot Behavior Tests
 // ============================================================================

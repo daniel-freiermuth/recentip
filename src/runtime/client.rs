@@ -354,6 +354,7 @@ fn complete_udp_subscription(
         endpoint,
         has_dedicated_socket,
         0,
+        None,
         Transport::Udp,
     );
 

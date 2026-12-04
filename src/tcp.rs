@@ -385,6 +385,26 @@ impl<T: TcpStream> TcpConnectionPool<T> {
         }
     }
 
+    /// Slots (`subscription_id`s) that hold a connection to `target`, each with
+    /// the local port the connection is bound to (`None` while it is still
+    /// being established).
+    ///
+    /// [`ensure_connected`](Self::ensure_connected) hands out whatever
+    /// connection a slot holds, so a subscription that requires a fixed local
+    /// port picks its slot from this list.
+    pub fn connection_slots(&self, target: SocketAddrV4) -> Vec<(u64, Option<u16>)> {
+        self.connections
+            .iter()
+            .filter(|entry| entry.key().0 == target)
+            .map(|entry| {
+                (
+                    entry.key().1,
+                    entry.value().get().map(|state| state.local_addr.port()),
+                )
+            })
+            .collect()
+    }
+
     /// Close connections to specific remote endpoints (for split-server reboot handling)
     ///
     /// This closes all connections whose remote `SocketAddr` appears in `endpoints`,

@@ -63,6 +63,11 @@ Implementation approach:
 - [ ] Investigate `feat_req_someip_700` - do we support disabled session handling?
 - [ ] Test: StopSubscribe session regression triggers reboot detection
 
+### TCP Connection Lifetime (`feat_req_someip_678` / `_679`)
+- [ ] Decide whether dropping the last TCP subscription closes its dedicated pooled connection (`client::handle_unsubscribe` never touches `TcpConnectionPool`; the connection and its reader task stay open until StopOffer, peer reboot or shutdown, and the slot's next subscriber reuses it). Closing on drop was tried: `drop(sub); subscribe(same fixed TCP port)` then fails 5/5 with `AddrNotAvailable` on loopback (old 4-tuple still in FIN_WAIT until the server closes), BSD-derived stacks (QNX) may hold the 4-tuple in TIME_WAIT for 2*MSL, and `subscribe_tcp_reuses_endpoint_port_after_resubscribe` documents the reuse as desired. Options: graceful close + await the peer's FIN before reconnecting from the same port, deferred close that a same-port re-subscribe can revive, or accept the failure
+- [ ] `sd::handle_subscribe_nack` removes `ClientSubscription`s but leaves their dedicated TCP connection open, like a drop
+- [ ] Unused subscription connections accumulate until StopOffer/reboot/shutdown: a fixed-port Subscribe never takes over a slot whose connection is bound to another port (it may still carry method calls), so each distinct fixed port dropped and re-subscribed from leaves one open connection (in turmoil every fixed-port Subscribe opens a new one, as the port is ignored). Resolve together with the close-on-drop decision above
+
 ---
 
 ## Next Steps
@@ -74,6 +79,7 @@ Implementation approach:
 5. **Test: StopSubscribe session regression triggers reboot detection** - complete coverage
 6. **Add test for event session ID handling** - `feat_req_someip_667`
 7. **Investigate `feat_req_someip_700`** - does the implementation support disabled session handling?
+8. **Decide TCP connection lifetime on subscription drop** - `feat_req_someip_678` vs. same-fixed-port re-subscribe (see Tasks)
 
 ---
 
