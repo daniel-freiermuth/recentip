@@ -874,11 +874,13 @@ fn detect_and_handle_peer_reboot(
 /// Per feat_req_someipsd_871: Services shall be expired if not updated after reboot.
 /// Per feat_req_someipsd_872: TCP connections to rebooted peer shall be reset.
 ///
-/// Returns actions to execute (TCP connection resets)
+/// Returns actions to execute (SD monitor events, TCP connection resets)
 fn handle_peer_reboot(peer_ip: Ipv4Addr, state: &mut RuntimeState) -> Vec<Action> {
-    // Expire services and collect TCP ports to close
+    let mut actions = Vec::new();
+
+    // Expire services (notifying SD monitors) and collect TCP ports to close
     let (has_kept_subscriptions, removed_service_tcp_endpoints) =
-        expire_services_from_rebooted_peer(peer_ip, state);
+        expire_services_from_rebooted_peer(peer_ip, state, &mut actions);
 
     // Expire server-side subscriptions and collect TCP ports to close
     let expired_tcp_ports = expire_server_subscriptions_from_rebooted_peer(peer_ip, state);
@@ -887,7 +889,6 @@ fn handle_peer_reboot(peer_ip: Ipv4Addr, state: &mut RuntimeState) -> Vec<Action
     expire_client_subscriptions_to_rebooted_peer(peer_ip, state);
 
     // Queue TCP connection reset action
-    let mut actions = Vec::new();
     queue_tcp_reset_for_rebooted_peer(
         peer_ip,
         has_kept_subscriptions,
@@ -901,10 +902,13 @@ fn handle_peer_reboot(peer_ip: Ipv4Addr, state: &mut RuntimeState) -> Vec<Action
 
 /// Expire services from a rebooted peer
 ///
+/// Queues a `ServiceExpired` SD event for every removed service.
+///
 /// Returns (has_kept_subscriptions, removed_service_tcp_endpoints)
 fn expire_services_from_rebooted_peer(
     peer_ip: Ipv4Addr,
     state: &mut RuntimeState,
+    actions: &mut Vec<Action>,
 ) -> (bool, Vec<SocketAddrV4>) {
     tracing::debug!("Expiring services from rebooted peer {}", peer_ip);
 
@@ -986,6 +990,14 @@ fn expire_services_from_rebooted_peer(
 
                 state.find_requests.remove(&key);
                 state.subscriptions.remove(&key);
+
+                // Emit SD event to monitors
+                actions.push(Action::EmitSdEvent {
+                    event: crate::SdEvent::ServiceExpired {
+                        service_id: key.service_id,
+                        instance_id: key.instance_id,
+                    },
+                });
             }
         }
     }
