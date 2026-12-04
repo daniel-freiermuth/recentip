@@ -61,7 +61,8 @@ use super::sd::{
     Action, build_find_message, build_subscribe_message_multi, build_unsubscribe_message,
 };
 use super::state::{
-    CallKey, DedicatedSubscriptionSocket, FindRequest, PendingCall, RuntimeState, ServiceKey,
+    CallKey, ClientSubscription, DedicatedSubscriptionSocket, FindRequest, PendingCall,
+    RuntimeState, ServiceKey,
 };
 use crate::config::{DEFAULT_FIND_REPETITIONS, PortSpec, Transport};
 use crate::net::UdpSocket;
@@ -563,6 +564,8 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
 
     // UDP subscription endpoint selection
     let endpoint_ip = get_endpoint_ip(state);
+    unsubscribe_abandoned_udp_subscriptions(state);
+    state.prune_closed_subscription_endpoints();
 
     // Check if this service already has a subscription - if so, need a different endpoint
     // to ensure events are routed to the correct subscription
@@ -759,6 +762,104 @@ pub async fn handle_subscribe_udp<U: UdpSocket>(
     );
 }
 
+/// Unsubscribe UDP subscriptions whose events can no longer reach anyone.
+///
+/// A subscribe future dropped before its response (e.g. by a timeout) never yields a
+/// `Subscription`, so no `Unsubscribe` ever arrives for it, yet its entries stay in
+/// `state.subscriptions` and keep the server sending to their endpoint. Unsubscribing
+/// them sends StopSubscribe and releases their endpoint, so the port can be bound
+/// again without receiving this service's events in another subscription.
+///
+/// Their pending ACK is forgotten as well: the StopSubscribe cancels their Subscribe
+/// on the server, so a retry of the same eventgroup must send its own Subscribe
+/// (after the StopSubscribe) rather than wait for the cancelled one's ACK.
+fn unsubscribe_abandoned_udp_subscriptions(state: &mut RuntimeState) {
+    let abandoned: Vec<(ServiceKey, u64, u16)> = state
+        .subscriptions
+        .iter()
+        .flat_map(|(key, subs)| {
+            subs.iter()
+                .filter(|sub| sub.transport == Transport::Udp && sub.events_tx.is_closed())
+                .map(|sub| (*key, sub.subscription_id, sub.eventgroup_id))
+        })
+        .collect();
+    for (key, subscription_id, eventgroup_id) in abandoned {
+        let (Some(service_id), Some(instance_id)) = (
+            crate::ServiceId::new(key.service_id),
+            crate::InstanceId::new(key.instance_id),
+        ) else {
+            continue;
+        };
+        state.forget_pending_subscription(key, subscription_id, eventgroup_id);
+        tracing::debug!(
+            "Unsubscribing abandoned subscription {} on {:04x}:{:04x} v{} eventgroup {:04x}",
+            subscription_id,
+            key.service_id,
+            key.instance_id,
+            key.major_version,
+            eventgroup_id
+        );
+        handle_unsubscribe(
+            service_id,
+            instance_id,
+            key.major_version,
+            eventgroup_id,
+            subscription_id,
+            state,
+        );
+    }
+}
+
+/// Send StopSubscribe for UDP subscriptions removed while the server may still hold them.
+///
+/// Used when subscription state is dropped without an `Unsubscribe`, but the server
+/// may still send events to the subscriptions' endpoints until their subscribe TTL
+/// ends:
+/// - the service's offer TTL expired: offers stopped reaching this client, yet the
+///   server may still run;
+/// - a multi-eventgroup subscription failed on the NACK of one eventgroup: the server
+///   accepted (or will accept) the others.
+///
+/// Once their socket closes, such a port can be bound by another subscription, which
+/// would then receive this service's events, so the server is told to stop first.
+pub fn stop_removed_udp_subscriptions(
+    state: &mut RuntimeState,
+    key: ServiceKey,
+    subscriptions: &[ClientSubscription],
+    sd_endpoint: SocketAddrV4,
+) {
+    let endpoint_ip = get_endpoint_ip(state);
+    let mut stopped = std::collections::HashSet::new();
+    for sub in subscriptions
+        .iter()
+        .filter(|sub| sub.transport == Transport::Udp)
+    {
+        let port = sub.local_endpoint.port();
+        if !stopped.insert((sub.eventgroup_id, port)) {
+            continue;
+        }
+        tracing::debug!(
+            "Stopping removed subscription to {:04x}:{:04x} v{} eventgroup {:04x} on port {}",
+            key.service_id,
+            key.instance_id,
+            key.major_version,
+            sub.eventgroup_id,
+            port
+        );
+        let msg = build_unsubscribe_message(
+            key.service_id,
+            key.instance_id,
+            key.major_version,
+            sub.eventgroup_id,
+            SocketAddrV4::new(endpoint_ip, port),
+            port,
+            state.sd_flags(true),
+            Transport::Udp,
+        );
+        state.queue_unicast_sd(msg, sd_endpoint);
+    }
+}
+
 /// Handle the unsubscribe of one eventgroup of a dropped `Subscription`
 pub fn handle_unsubscribe(
     service_id: crate::ServiceId,
@@ -802,11 +903,17 @@ pub fn handle_unsubscribe(
             !(s.subscription_id == subscription_id && s.eventgroup_id == eventgroup_id)
         });
 
-        // Count remaining subscriptions for this eventgroup
-        let remaining_for_eventgroup = subs
-            .iter()
-            .filter(|s| s.eventgroup_id == eventgroup_id)
-            .count();
+        // Count remaining subscriptions of this eventgroup on the same endpoint port.
+        // The server keeps one subscriber per (eventgroup, endpoint), so only these
+        // share the server-side subscription that a StopSubscribe would end; one on
+        // another port keeps its own and is unaffected by stopping this endpoint.
+        let remaining_for_eventgroup = removed_endpoint.map_or(0, |endpoint| {
+            subs.iter()
+                .filter(|s| {
+                    s.eventgroup_id == eventgroup_id && s.local_endpoint.port() == endpoint.port()
+                })
+                .count()
+        });
 
         (
             removed_endpoint,
@@ -858,8 +965,8 @@ pub fn handle_unsubscribe(
         );
     }
 
-    // TODO looks fishy: We should unsub for every port
-    // Only send SD StopSubscribe if this was the last subscription for this eventgroup
+    // Only send SD StopSubscribe if no other subscription of this eventgroup still
+    // uses the same endpoint
     if remaining_for_eventgroup > 0 {
         tracing::debug!(
             "Subscription {} dropped for {:04x}:{:04x} v{} eventgroup {:04x}, but {} other(s) remain",
@@ -873,14 +980,17 @@ pub fn handle_unsubscribe(
         return;
     }
 
-    // Must have the removed endpoint to build the StopSubscribe message
+    // No entry was found: the subscription is already gone, e.g. a `Subscription`
+    // dropped just before another subscribe unsubscribed it as abandoned
+    // (`unsubscribe_abandoned_udp_subscriptions`), which already sent StopSubscribe.
     let Some(subscription_endpoint) = removed_endpoint else {
-        tracing::error!(
-            "Cannot send StopSubscribe for {:04x}:{:04x} eventgroup {:04x}: \
-             subscription endpoint was not captured",
+        tracing::debug!(
+            "No StopSubscribe for {:04x}:{:04x} eventgroup {:04x}: \
+             subscription {} already removed",
             service_id.value(),
             instance_id.value(),
-            eventgroup_id
+            eventgroup_id,
+            subscription_id
         );
         return;
     };

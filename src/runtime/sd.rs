@@ -858,9 +858,34 @@ pub fn handle_subscribe_nack(entry: &SdEntry, state: &mut RuntimeState) {
                     let _ = response.send(Err(crate::error::Error::SubscriptionRejected));
                 }
 
-                // Clean up any eventgroups that were already added to subscriptions
+                // Clean up any eventgroups that were already added to subscriptions.
+                // The server accepted (or will accept) the other eventgroups, so stop
+                // them there: once the failed subscription's socket closes, its port
+                // may be bound by another subscription.
                 if let Some(subs) = state.subscriptions.get_mut(&key) {
-                    subs.retain(|s| s.subscription_id != pending.subscription_id);
+                    let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(subs)
+                        .into_iter()
+                        .partition(|s| s.subscription_id == pending.subscription_id);
+                    let accepted: Vec<_> = removed
+                        .into_iter()
+                        .filter(|s| {
+                            s.eventgroup_id != entry.eventgroup_id
+                                && !kept.iter().any(|k| {
+                                    k.eventgroup_id == s.eventgroup_id
+                                        && k.local_endpoint.port() == s.local_endpoint.port()
+                                })
+                        })
+                        .collect();
+                    *subs = kept;
+                    let sd_endpoint = state.discovered.get(&key).map(|d| d.sd_endpoint);
+                    if let Some(sd_endpoint) = sd_endpoint {
+                        super::client::stop_removed_udp_subscriptions(
+                            state,
+                            key,
+                            &accepted,
+                            sd_endpoint,
+                        );
+                    }
                 }
 
                 // Remove remaining pending subscriptions for other eventgroups of this subscription
