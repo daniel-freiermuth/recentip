@@ -2206,6 +2206,68 @@ fn test_is_offer_alive_ttl_cleanup() {
     sim.run().unwrap();
 }
 
+/// A `find()` issued after the discovered offer's TTL expired, but before the
+/// periodic cycle purges the stale entry, must not resolve to the expired
+/// service. It must send a FindService and resolve with the fresh (unicast)
+/// offer the server sends in response.
+#[test_log::test]
+fn test_find_after_ttl_expiry_does_not_resolve_to_stale_offer() {
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(20))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = recentip::configure()
+            .sd_multicast_group(DEFAULT_SD_MULTICAST)
+            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+            .offer_ttl(2)
+            .cyclic_offer_delay(10_000) // no cyclic re-offer inside the test window
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let _offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(1, 0)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_secs(18)).await;
+        Ok(())
+    });
+
+    sim.client("client", async {
+        // Client purges expired discoveries only once per cyclic_offer_delay (10 s)
+        let runtime = crate::helpers::turmoil_builder("client")
+            .cyclic_offer_delay(10_000)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy = runtime.find(TEST_SERVICE_ID).await.unwrap();
+        assert!(proxy.is_offer_alive());
+        drop(proxy);
+
+        // Past the 2 s TTL, before the client's periodic purge at t=10 s
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let proxy = tokio::time::timeout(Duration::from_secs(3), runtime.find(TEST_SERVICE_ID))
+            .await
+            .expect("find should resolve via a fresh offer")
+            .unwrap();
+        assert!(
+            proxy.is_offer_alive(),
+            "find must not resolve to a discovered service whose TTL already expired"
+        );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 /// Test that static proxy can check if service is alive via SD
 #[test_log::test]
 fn test_is_offer_alive_static_proxy_with_sd() {
