@@ -410,13 +410,33 @@ pub struct ClientSubscription {
     /// Local endpoint for this subscription (events are received on this port)
     pub(crate) local_endpoint: SocketAddrV4,
     pub(crate) transport: crate::config::Transport,
-    /// True if this subscription has a dedicated socket task (UDP subscriptions only)
-    /// TCP subscriptions receive events via the shared TCP connection handler
-    pub(crate) has_dedicated_socket: bool,
+    /// Keeps the dedicated socket task alive (UDP subscriptions only, `None` when events
+    /// arrive on a shared endpoint). TCP subscriptions receive events via the shared TCP
+    /// connection handler.
+    pub(crate) dedicated_socket: Option<DedicatedSocketLease>,
     /// The connection key used for TCP subscriptions (0 = shared connection, >0 = dedicated)
     /// Used for routing: events from `conn_key=0` only go to subscriptions with `conn_key=0`
     pub(crate) tcp_conn_key: u64,
     // pub(crate) sd_endpoint: SocketAddr,
+}
+
+/// Keeps the receiver task of a dedicated UDP subscription socket running while held.
+///
+/// Every [`ClientSubscription`] served by the socket holds a clone. Once the runtime has
+/// removed all of them (unsubscribe, `StopOffer`, peer reboot, TTL expiry), the task
+/// ends, closes the socket and drops its event sender, which ends the `Subscription`.
+#[derive(Clone)]
+pub struct DedicatedSocketLease {
+    /// Never sent on: dropping the last clone closes the channel the task waits on.
+    _release_on_drop: mpsc::Sender<std::convert::Infallible>,
+}
+
+impl DedicatedSocketLease {
+    pub(crate) const fn new(release_on_drop: mpsc::Sender<std::convert::Infallible>) -> Self {
+        Self {
+            _release_on_drop: release_on_drop,
+        }
+    }
 }
 
 /// Receiver task of a dedicated UDP subscription socket (client-side).
@@ -424,9 +444,12 @@ pub struct ClientSubscription {
 /// The task owns the socket, so its port stays bound until the task has ended.
 pub struct DedicatedSubscriptionSocket {
     pub(crate) task: tokio::task::JoinHandle<()>,
-    /// Weak handle to the channel the task forwards events into; does not keep it open.
-    /// Once its receiver (the `Subscription`) is dropped, the task exits on its next poll.
+    /// Weak handle to the channel the task forwards events into. It is closed once the
+    /// `Subscription` (receiver) is dropped; the task then exits on its next poll.
     pub(crate) events_tx: mpsc::WeakSender<crate::Event>,
+    /// Weak handle to the task's lease channel. It cannot be upgraded once every
+    /// [`DedicatedSocketLease`] is dropped; the task then exits on its next poll.
+    pub(crate) lease: mpsc::WeakSender<std::convert::Infallible>,
 }
 
 /// Task of a server-side UDP RPC socket.
@@ -912,7 +935,7 @@ impl RuntimeState {
         events_tx: &mpsc::Sender<crate::Event>,
         response: oneshot::Sender<crate::error::Result<u64>>,
         endpoint: SocketAddrV4,
-        has_dedicated_socket: bool,
+        dedicated_socket: Option<&DedicatedSocketLease>,
         tcp_conn_key: u64,
         transport: Transport,
     ) -> Vec<u16> {
@@ -924,7 +947,7 @@ impl RuntimeState {
                 eventgroup_id,
                 events_tx: events_tx.clone(),
                 local_endpoint: endpoint,
-                has_dedicated_socket,
+                dedicated_socket: dedicated_socket.cloned(),
                 tcp_conn_key,
                 transport,
             });
@@ -1206,7 +1229,7 @@ mod tests {
             &events_tx,
             response_tx,
             "127.0.0.1:40000".parse().unwrap(),
-            false,
+            None,
             0,
             Transport::Udp,
         );
@@ -1255,6 +1278,8 @@ mod tests {
         has_dedicated_socket: bool,
     ) -> oneshot::Receiver<Result<u64>> {
         let (events_tx, _events_rx) = mpsc::channel(1);
+        let (lease_tx, _lease_rx) = mpsc::channel(1);
+        let lease = has_dedicated_socket.then(|| DedicatedSocketLease::new(lease_tx));
         let (response_tx, response_rx) = oneshot::channel();
         state.record_subscription_state(
             key,
@@ -1263,7 +1288,7 @@ mod tests {
             &events_tx,
             response_tx,
             endpoint,
-            has_dedicated_socket,
+            lease.as_ref(),
             0,
             Transport::Udp,
         );
@@ -1622,7 +1647,7 @@ mod tests {
             &events_tx,
             response_tx,
             state.client_rpc_endpoint,
-            false,
+            None,
             0,
             Transport::Udp,
         );
@@ -1669,7 +1694,7 @@ mod tests {
             &events_tx,
             response_tx,
             "127.0.0.1:40000".parse().unwrap(),
-            false,
+            None,
             conn_key,
             Transport::Tcp,
         );
@@ -1709,7 +1734,7 @@ mod tests {
                 tx,
                 response_tx,
                 state.client_rpc_endpoint,
-                false,
+                None,
                 0,
                 Transport::Udp,
             );
@@ -1757,7 +1782,7 @@ mod tests {
             &udp_tx,
             response_tx,
             local,
-            false,
+            None,
             0,
             Transport::Udp,
         );
@@ -1769,7 +1794,7 @@ mod tests {
             &tcp_tx,
             response_tx,
             local,
-            false,
+            None,
             0,
             Transport::Tcp,
         );
