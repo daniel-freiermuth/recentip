@@ -1234,6 +1234,163 @@ fn tcp_subscription_reusing_rpc_connection_receives_events() {
     );
 }
 
+/// Runs the RPC-first eventgroup isolation scenario and returns the number of
+/// events received by the (EG1, EG2) subscribers.
+///
+/// The client opens the TCP connection with an RPC call, then subscribes to EG1
+/// and EG2 of the same service — concurrently via `tokio::join!` or one after
+/// the other. The server only publishes an EG1 event.
+fn rpc_first_eventgroup_isolation(concurrent: bool) -> (usize, usize) {
+    let eg1_received = Arc::new(AtomicUsize::new(0));
+    let eg2_received = Arc::new(AtomicUsize::new(0));
+    let eg1_clone = Arc::clone(&eg1_received);
+    let eg2_clone = Arc::clone(&eg2_received);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+
+        let offering = runtime
+            .offer(TCP_PUB_SUB_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TCP_PUB_SUB_SERVICE_VERSION.0, TCP_PUB_SUB_SERVICE_VERSION.1)
+            .tcp()
+            .start()
+            .await
+            .unwrap();
+
+        // Only EG1 has an event; nothing is ever published to EG2.
+        let event_handle1 = offering
+            .event(EventId::new(0x8001).unwrap())
+            .eventgroup(EventgroupId::new(0x0001).unwrap())
+            .create()
+            .await
+            .unwrap();
+
+        // Give the client time to call the method and subscribe to both eventgroups.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        for i in 0..5u8 {
+            event_handle1.notify(&[i]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        Ok(())
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let runtime = crate::helpers::turmoil_builder("client")
+            .preferred_transport(Transport::Tcp)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let proxy =
+            tokio::time::timeout(Duration::from_secs(5), runtime.find(TCP_PUB_SUB_SERVICE_ID))
+                .await
+                .expect("Discovery timeout")
+                .expect("Service available");
+
+        // 1. RPC first — opens the TCP connection to the server.
+        proxy
+            .fire_and_forget(MethodId::new(0x0001).unwrap(), b"ping")
+            .await
+            .unwrap();
+
+        // 2. Subscribe to two eventgroups of the same service.
+        let eg1 = EventgroupId::new(0x0001).unwrap();
+        let eg2 = EventgroupId::new(0x0002).unwrap();
+        let (sub1, sub2) = if concurrent {
+            tokio::join!(proxy.subscribe(eg1), proxy.subscribe(eg2))
+        } else {
+            let sub1 = proxy.subscribe(eg1).await;
+            (sub1, proxy.subscribe(eg2).await)
+        };
+        let mut sub1 = sub1.expect("Subscribe to EG1 should succeed");
+        let mut sub2 = sub2.expect("Subscribe to EG2 should succeed");
+
+        let collect_eg1 = async move {
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(3), sub1.next())
+                .await
+                .ok()
+                .flatten()
+            {
+                tracing::info!(
+                    "[client] EG1 received event_id={:04x}",
+                    event.event_id.value()
+                );
+                eg1_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let collect_eg2 = async move {
+            while let Some(event) = tokio::time::timeout(Duration::from_secs(3), sub2.next())
+                .await
+                .ok()
+                .flatten()
+            {
+                tracing::warn!(
+                    "[client] EG2 unexpectedly received event_id={:04x}",
+                    event.event_id.value()
+                );
+                eg2_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        tokio::join!(collect_eg1, collect_eg2);
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    (
+        eg1_received.load(Ordering::SeqCst),
+        eg2_received.load(Ordering::SeqCst),
+    )
+}
+
+/// Eventgroup isolation must not depend on whether the application made an RPC
+/// call before subscribing: with an RPC connection already open, subscribing to
+/// EG1 and then EG2 of the same service must not deliver EG1 events to the EG2
+/// subscriber (compare `tcp_concurrent_subscriptions_isolated_event_delivery`).
+#[test_log::test]
+fn tcp_rpc_first_sequential_subscriptions_isolated_event_delivery() {
+    covers!(feat_req_someip_644, feat_req_someipsd_767);
+
+    let (eg1_count, eg2_count) = rpc_first_eventgroup_isolation(false);
+
+    assert!(
+        eg1_count >= 3,
+        "EG1 subscriber should receive EG1 events, got {eg1_count}"
+    );
+    assert_eq!(
+        eg2_count, 0,
+        "EG2 subscriber must receive NO events (server only sent to EG1), got {eg2_count}"
+    );
+}
+
+/// Same as `tcp_rpc_first_sequential_subscriptions_isolated_event_delivery`, but
+/// both Subscribe commands are in flight at the same time.
+#[test_log::test]
+fn tcp_rpc_first_concurrent_subscriptions_isolated_event_delivery() {
+    covers!(feat_req_someip_644, feat_req_someipsd_767);
+
+    let (eg1_count, eg2_count) = rpc_first_eventgroup_isolation(true);
+
+    assert!(
+        eg1_count >= 3,
+        "EG1 subscriber should receive EG1 events, got {eg1_count}"
+    );
+    assert_eq!(
+        eg2_count, 0,
+        "EG2 subscriber must receive NO events (server only sent to EG1), got {eg2_count}"
+    );
+}
+
 const TCP_SHARED_PORT_SERVICE_A: u16 = 0x2346;
 const TCP_SHARED_PORT_SERVICE_B: u16 = 0x2347;
 

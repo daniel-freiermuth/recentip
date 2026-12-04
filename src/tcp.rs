@@ -67,7 +67,7 @@ pub struct ClientTcpMessage {
     pub data: Bytes,
     /// The peer address this message came from
     pub from: SocketAddrV4,
-    /// The subscription ID this message is for (0 for RPC)
+    /// The connection key (subscription slot) of the connection this message arrived on
     pub subscription_id: u64,
 }
 
@@ -94,6 +94,15 @@ pub struct TcpCleanupRequest {
     /// Unique ID assigned when the connection was created
     pub connection_id: u64,
 }
+
+/// Connection key of the first subscription slot of every service.
+///
+/// `RuntimeState::allocate_tcp_conn_key` hands out slots starting here, and
+/// [`TcpConnectionPool::send`] opens a missing RPC connection in this slot. The
+/// first TCP subscription of each service therefore shares the RPC connection
+/// (`feat_req_someip_644`), while further subscriptions of the same service get
+/// their own connections and keep their events apart.
+pub const FIRST_SUBSCRIPTION_CONN_KEY: u64 = 1;
 
 /// TCP connection pool manages connections to remote peers.
 ///
@@ -168,9 +177,9 @@ impl<T: TcpStream> TcpConnectionPool<T> {
     ///
     /// When a new connection is established, a reader task is spawned to receive
     /// responses and forward them to the runtime via the `msg_tx` channel.
-    /// Uses `subscription_id` 0 for RPC traffic (method calls/responses), but
-    /// will reuse any existing subscription connection to the same target rather
-    /// than opening a second TCP connection (`feat_req_someip_644`).
+    /// Reuses any existing connection to the same target rather than opening a
+    /// second TCP connection (`feat_req_someip_644`). A new connection is opened in
+    /// the first subscription slot ([`FIRST_SUBSCRIPTION_CONN_KEY`]).
     ///
     /// # Errors
     ///
@@ -198,8 +207,8 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             }
         }
 
-        // No existing connection — establish a new RPC connection (subscription_id = 0).
-        let key = (target, 0);
+        // No existing connection — open one in the first subscription slot.
+        let key = (target, FIRST_SUBSCRIPTION_CONN_KEY);
         let cell = self
             .connections
             .entry(key)
@@ -207,7 +216,14 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             .clone();
 
         let state = cell
-            .get_or_try_init(|| self.do_connect(target, 0, Ipv4Addr::UNSPECIFIED, PortSpec::Any))
+            .get_or_try_init(|| {
+                self.do_connect(
+                    target,
+                    FIRST_SUBSCRIPTION_CONN_KEY,
+                    Ipv4Addr::UNSPECIFIED,
+                    PortSpec::Any,
+                )
+            })
             .await?;
 
         // Send the data
@@ -218,9 +234,7 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             .map_err(io::Error::from)
     }
 
-    /// Ensure a connection exists to a peer and return our local address on that
-    /// connection together with the connection key its reader task tags received
-    /// messages with.
+    /// Ensure a connection exists to a peer and return our local address on that connection.
     ///
     /// This is used for TCP pub/sub: the client must connect to the server BEFORE
     /// subscribing (per `feat_req_someipsd_767`), and must advertise the correct
@@ -228,9 +242,9 @@ impl<T: TcpStream> TcpConnectionPool<T> {
     /// events back on the same connection.
     ///
     /// The `subscription_id` allows multiple connections per server (one per subscription),
-    /// mirroring UDP's per-subscription socket approach. Use 0 for RPC connections.
-    /// If an RPC connection (key 0) already exists it is reused and key 0 is returned,
-    /// so the caller must route events by the returned key, not by `subscription_id`.
+    /// mirroring UDP's per-subscription socket approach. An RPC connection opened by
+    /// [`Self::send`] occupies slot [`FIRST_SUBSCRIPTION_CONN_KEY`] and is reused by
+    /// the subscription requesting that slot.
     ///
     /// This method coordinates concurrent connection attempts to the same endpoint:
     /// only one task actually establishes the connection while others wait on the result.
@@ -245,25 +259,7 @@ impl<T: TcpStream> TcpConnectionPool<T> {
         subscription_id: u64,
         local_ip: Ipv4Addr,
         local_port: PortSpec,
-    ) -> io::Result<(SocketAddrV4, u64)> {
-        // If there is already an RPC connection (subscription_id = 0) to this target,
-        // reuse it for the subscription. This satisfies feat_req_someip_644: one TCP
-        // connection per client–server pair. We only reuse the RPC slot (0), not
-        // other subscription connections — those have distinct conn_keys for event
-        // routing isolation between eventgroups.
-        let rpc_key = (target, 0u64);
-        if let Some(cell) = self.connections.get(&rpc_key)
-            && let Some(state) = cell.value().get()
-        {
-            tracing::debug!(
-                "Reusing existing RPC TCP connection to {} (local addr: {}) for subscription conn_key={}",
-                target,
-                state.local_addr,
-                subscription_id
-            );
-            return Ok((state.local_addr, 0));
-        }
-
+    ) -> io::Result<SocketAddrV4> {
         let key = (target, subscription_id);
 
         // Get or create a OnceCell for this connection
@@ -279,7 +275,7 @@ impl<T: TcpStream> TcpConnectionPool<T> {
             .get_or_try_init(|| self.do_connect(target, subscription_id, local_ip, local_port))
             .await?;
 
-        Ok((state.local_addr, subscription_id))
+        Ok(state.local_addr)
     }
 
     /// Perform the actual TCP connection and setup.
