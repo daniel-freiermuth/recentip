@@ -61,7 +61,7 @@ use bytes::Bytes;
 use tokio::time::Instant;
 
 use super::state::{
-    DiscoveredService, MultiEventgroupSubscriptionKey, OfferedService, PendingServerResponse,
+    AwaitingAckKey, DiscoveredService, OfferedService, PendingServerResponse,
     PendingSubscriptionKey, RuntimeState, ServerSubscription, ServiceKey, SubscriberKey,
 };
 use crate::OfferedEndpoints;
@@ -782,37 +782,24 @@ pub fn handle_subscribe_ack(entry: &SdEntry, state: &mut RuntimeState) {
     };
 
     if let Some(pending_list) = state.pending_subscriptions.remove(&pending_key) {
-        for pending in pending_list {
-            // Check if this is part of a multi-eventgroup subscription
-            let multi_key = MultiEventgroupSubscriptionKey {
+        for subscription_id in pending_list {
+            let awaiting_key = AwaitingAckKey {
                 service_id: entry.service_id,
                 instance_id: entry.instance_id,
                 major_version: entry.major_version,
-                subscription_id: pending.subscription_id,
+                subscription_id,
             };
 
-            if let Some(multi_sub) = state.multi_eventgroup_subscriptions.get_mut(&multi_key) {
-                // Mark this eventgroup as ACKed
-                multi_sub.acked_eventgroups.insert(entry.eventgroup_id);
+            let Some(awaiting) = state.awaiting_ack.get_mut(&awaiting_key) else {
+                continue;
+            };
+            awaiting.remaining.remove(&entry.eventgroup_id);
 
-                // Check if ALL eventgroups in this subscription are now ACKed
-                let all_acked = multi_sub
-                    .eventgroup_ids
-                    .iter()
-                    .all(|eg| multi_sub.acked_eventgroups.contains(eg));
-
-                if all_acked {
-                    // Remove from multi_eventgroup_subscriptions and send success
-                    if let Some(completed) = state.multi_eventgroup_subscriptions.remove(&multi_key)
-                        && let Some(response) = completed.response
-                    {
-                        let _ = response.send(Ok(pending.subscription_id));
-                    }
-                }
-                // If not all ACKed yet, wait for more ACKs
-            } else if let Some(response) = pending.response {
-                // Single-eventgroup subscription - respond immediately
-                let _ = response.send(Ok(pending.subscription_id));
+            // Respond only once ALL eventgroups of this subscription are ACKed
+            if awaiting.remaining.is_empty()
+                && let Some(completed) = state.awaiting_ack.remove(&awaiting_key)
+            {
+                let _ = completed.response.send(Ok(subscription_id));
             }
         }
     }
@@ -843,46 +830,40 @@ pub fn handle_subscribe_nack(entry: &SdEntry, state: &mut RuntimeState) {
     };
 
     if let Some(pending_list) = state.pending_subscriptions.remove(&pending_key) {
-        for pending in pending_list {
-            // Check if this is part of a multi-eventgroup subscription
-            let multi_key = MultiEventgroupSubscriptionKey {
+        for subscription_id in pending_list {
+            let awaiting_key = AwaitingAckKey {
                 service_id: entry.service_id,
                 instance_id: entry.instance_id,
                 major_version: entry.major_version,
-                subscription_id: pending.subscription_id,
+                subscription_id,
             };
 
-            if let Some(multi_sub) = state.multi_eventgroup_subscriptions.remove(&multi_key) {
-                // NACK received - fail the entire multi-eventgroup subscription immediately
-                if let Some(response) = multi_sub.response {
-                    let _ = response.send(Err(crate::error::Error::SubscriptionRejected));
-                }
+            let Some(awaiting) = state.awaiting_ack.remove(&awaiting_key) else {
+                continue;
+            };
 
-                // Clean up any eventgroups that were already added to subscriptions
-                if let Some(subs) = state.subscriptions.get_mut(&key) {
-                    subs.retain(|s| s.subscription_id != pending.subscription_id);
-                }
+            // NACK received - fail the entire subscription immediately
+            let _ = awaiting
+                .response
+                .send(Err(crate::error::Error::SubscriptionRejected));
 
-                // Remove remaining pending subscriptions for other eventgroups of this subscription
-                for &eg_id in &multi_sub.eventgroup_ids {
-                    if eg_id != entry.eventgroup_id {
-                        let other_pending_key = PendingSubscriptionKey {
-                            service_id: entry.service_id,
-                            instance_id: entry.instance_id,
-                            major_version: entry.major_version,
-                            eventgroup_id: eg_id,
-                        };
-                        if let Some(other_pending_list) =
-                            state.pending_subscriptions.get_mut(&other_pending_key)
-                        {
-                            other_pending_list
-                                .retain(|p| p.subscription_id != pending.subscription_id);
-                        }
-                    }
+            // Clean up any eventgroups that were already added to subscriptions
+            if let Some(subs) = state.subscriptions.get_mut(&key) {
+                subs.retain(|s| s.subscription_id != subscription_id);
+            }
+
+            // Remove this subscription from the pending lists of its not-yet-ACKed
+            // eventgroups (ACKed eventgroups' lists were removed by their ACK)
+            for &eg_id in &awaiting.remaining {
+                let other_pending_key = PendingSubscriptionKey {
+                    eventgroup_id: eg_id,
+                    ..pending_key
+                };
+                if let Some(other_pending_list) =
+                    state.pending_subscriptions.get_mut(&other_pending_key)
+                {
+                    other_pending_list.retain(|&id| id != subscription_id);
                 }
-            } else if let Some(response) = pending.response {
-                // Single-eventgroup subscription - respond with error
-                let _ = response.send(Err(crate::error::Error::SubscriptionRejected));
             }
         }
     }

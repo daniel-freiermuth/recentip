@@ -433,30 +433,22 @@ pub struct PendingSubscriptionKey {
     pub(crate) eventgroup_id: u16,
 }
 
-/// Pending subscription waiting for ACK/NACK from server
-pub struct PendingSubscription {
-    pub(crate) subscription_id: u64,
-    pub(crate) response: Option<oneshot::Sender<crate::error::Result<u64>>>,
-}
-
-/// Key for tracking multi-eventgroup subscriptions
-/// A multi-eventgroup subscription uses the same `subscription_id` for all eventgroups
+/// Key for a subscribe call waiting for its ACKs.
+/// One subscribe call uses the same `subscription_id` for all its eventgroups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MultiEventgroupSubscriptionKey {
+pub struct AwaitingAckKey {
     pub(crate) service_id: u16,
     pub(crate) instance_id: u16,
     pub(crate) major_version: u8,
     pub(crate) subscription_id: u64,
 }
 
-/// State for a multi-eventgroup subscription waiting for all ACKs
-pub struct MultiEventgroupSubscription {
-    /// All eventgroup IDs in this subscription
-    pub(crate) eventgroup_ids: Vec<u16>,
-    /// Eventgroups that have been `ACKed` (set)
-    pub(crate) acked_eventgroups: HashSet<u16>,
+/// A subscribe call waiting for ALL its eventgroups to be `ACKed` (or any `NACKed`)
+pub struct AwaitingAck {
+    /// Eventgroups not yet `ACKed`
+    pub(crate) remaining: HashSet<u16>,
     /// Response channel to send result when all `ACKed` or any `NACKed`
-    pub(crate) response: Option<oneshot::Sender<crate::error::Result<u64>>>,
+    pub(crate) response: oneshot::Sender<crate::error::Result<u64>>,
 }
 
 // ============================================================================
@@ -509,12 +501,11 @@ pub struct RuntimeState {
     pub(crate) static_listeners: HashMap<SubscriberKey, mpsc::Sender<crate::Event>>,
     /// Pending RPC calls waiting for responses
     pub(crate) pending_calls: HashMap<CallKey, PendingCall>,
-    /// Pending subscriptions waiting for ACK/NACK (single eventgroup subscriptions)
-    pub(crate) pending_subscriptions: HashMap<PendingSubscriptionKey, Vec<PendingSubscription>>,
-    /// Multi-eventgroup subscriptions waiting for ALL ACKs (or any NACK)
+    /// Subscription IDs waiting for ACK/NACK, per eventgroup
+    pub(crate) pending_subscriptions: HashMap<PendingSubscriptionKey, Vec<u64>>,
+    /// Subscribe calls waiting for ALL ACKs (or any NACK)
     /// "All or nothing" semantics: subscription only succeeds if ALL eventgroups ACK
-    pub(crate) multi_eventgroup_subscriptions:
-        HashMap<MultiEventgroupSubscriptionKey, MultiEventgroupSubscription>,
+    pub(crate) awaiting_ack: HashMap<AwaitingAckKey, AwaitingAck>,
     /// Client ID for outgoing requests
     pub(crate) client_id: u16,
     /// SD session ID counter for multicast messages (per `feat_req_someipsd_41`)
@@ -601,7 +592,7 @@ impl RuntimeState {
             static_listeners: HashMap::new(),
             pending_calls: HashMap::new(),
             pending_subscriptions: HashMap::new(),
-            multi_eventgroup_subscriptions: HashMap::new(),
+            awaiting_ack: HashMap::new(),
             client_id,
             multicast_session_id: 1,
             unicast_session_id: 1,
@@ -873,9 +864,9 @@ impl RuntimeState {
     ///
     /// This is the shared core of every subscribe path (UDP inline, TCP concurrent):
     /// 1. Push [`ClientSubscription`] entries for each eventgroup
-    /// 2. Multi-eventgroup all-or-nothing completion (response sent only once
-    ///    every eventgroup is ACKed; any NACK fails the whole subscription)
-    /// 3. Track [`PendingSubscription`] per eventgroup, collecting first-waiter IDs
+    /// 2. All-or-nothing completion (response sent only once every eventgroup
+    ///    is ACKed; any NACK fails the whole subscription)
+    /// 3. Track the subscription ID per eventgroup, collecting first-waiter IDs
     ///
     /// Returns eventgroup IDs that need a Subscribe SD message (first-waiter only —
     /// if another subscription for the same eventgroup is already pending, no
@@ -885,7 +876,7 @@ impl RuntimeState {
         &mut self,
         key: ServiceKey,
         subscription_id: u64,
-        eventgroup_ids: &[u16],
+        eventgroup_ids: &vec1::Vec1<u16>,
         events_tx: &mpsc::Sender<crate::Event>,
         response: oneshot::Sender<crate::error::Result<u64>>,
         endpoint: SocketAddrV4,
@@ -907,26 +898,19 @@ impl RuntimeState {
             });
         }
 
-        // 2. Multi-eventgroup all-or-nothing tracking
-        let is_multi_eventgroup = eventgroup_ids.len() > 1;
-        let mut response_opt = Some(response);
-
-        if is_multi_eventgroup {
-            let multi_key = MultiEventgroupSubscriptionKey {
+        // 2. All-or-nothing tracking
+        self.awaiting_ack.insert(
+            AwaitingAckKey {
                 service_id: key.service_id,
                 instance_id: key.instance_id,
                 major_version: key.major_version,
                 subscription_id,
-            };
-            self.multi_eventgroup_subscriptions.insert(
-                multi_key,
-                MultiEventgroupSubscription {
-                    eventgroup_ids: eventgroup_ids.to_vec(),
-                    acked_eventgroups: HashSet::new(),
-                    response: response_opt.take(),
-                },
-            );
-        }
+            },
+            AwaitingAck {
+                remaining: eventgroup_ids.iter().copied().collect(),
+                response,
+            },
+        );
 
         // 3. Track pending subscriptions, collect first-waiter eventgroup IDs
         let mut eventgroups_to_subscribe = Vec::new();
@@ -939,14 +923,7 @@ impl RuntimeState {
             };
             let pending_list = self.pending_subscriptions.entry(pending_key).or_default();
             let is_first_waiter = pending_list.is_empty();
-            pending_list.push(PendingSubscription {
-                subscription_id,
-                response: if is_multi_eventgroup {
-                    None
-                } else {
-                    response_opt.take()
-                },
-            });
+            pending_list.push(subscription_id);
             if is_first_waiter {
                 eventgroups_to_subscribe.push(eventgroup_id);
             }
@@ -1162,18 +1139,10 @@ mod tests {
         RuntimeState::new(addr, client_rpc_addr, client_rpc_tx, test_config())
     }
 
-    fn ack(eventgroup_id: u16) -> crate::wire::SdEntry {
-        crate::wire::SdEntry::subscribe_eventgroup_ack(
-            SUB_KEY.service_id,
-            SUB_KEY.instance_id,
-            SUB_KEY.major_version,
-            eventgroup_id,
-            3,
-            0,
-        )
-    }
-
-    fn record(state: &mut RuntimeState, eventgroup_ids: &[u16]) -> oneshot::Receiver<Result<u64>> {
+    fn record(
+        state: &mut RuntimeState,
+        eventgroup_ids: &vec1::Vec1<u16>,
+    ) -> oneshot::Receiver<Result<u64>> {
         let (events_tx, _events_rx) = mpsc::channel(1);
         let (response_tx, response_rx) = oneshot::channel();
         state.record_subscription_state(
@@ -1188,23 +1157,6 @@ mod tests {
             Transport::Udp,
         );
         response_rx
-    }
-
-    /// A single-eventgroup subscription is tracked as a plain pending
-    /// subscription: the response rides on the `PendingSubscription` and no
-    /// all-or-nothing entry is created.
-    #[test_log::test]
-    fn single_eventgroup_subscription_is_not_multi_tracked() {
-        let mut state = test_state();
-        let mut response_rx = record(&mut state, &[0x0010]);
-
-        assert!(
-            state.multi_eventgroup_subscriptions.is_empty(),
-            "single-eventgroup subscription must not create multi-eventgroup tracking"
-        );
-
-        crate::runtime::sd::handle_subscribe_ack(&ack(0x0010), &mut state);
-        assert_eq!(response_rx.try_recv().unwrap().unwrap(), 7);
     }
 
     /// Port of the UDP subscription recorded by [`record`].
@@ -1253,7 +1205,7 @@ mod tests {
     #[test_log::test]
     fn unsubscribing_last_udp_user_releases_endpoint() {
         let mut state = test_state();
-        let _response_rx = record(&mut state, &[0x0010]);
+        let _response_rx = record(&mut state, &vec1::vec1![0x0010]);
         state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
 
         unsubscribe(&mut state, 0x0010);
@@ -1270,7 +1222,7 @@ mod tests {
     #[test_log::test]
     fn unsubscribing_one_eventgroup_keeps_shared_endpoint() {
         let mut state = test_state();
-        let _response_rx = record(&mut state, &[0x0010, 0x0020]);
+        let _response_rx = record(&mut state, &vec1::vec1![0x0010, 0x0020]);
         state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
 
         unsubscribe(&mut state, 0x0010);
@@ -1595,7 +1547,7 @@ mod tests {
         state.record_subscription_state(
             SUB_KEY,
             7,
-            &[0x0001, 0x0002],
+            &vec1::vec1![0x0001, 0x0002],
             &events_tx,
             response_tx,
             state.client_rpc_endpoint,
@@ -1642,7 +1594,7 @@ mod tests {
         state.record_subscription_state(
             SUB_KEY,
             7,
-            &[0x0001, 0x0002, 0x0003],
+            &vec1::vec1![0x0001, 0x0002, 0x0003],
             &events_tx,
             response_tx,
             "127.0.0.1:40000".parse().unwrap(),
@@ -1682,7 +1634,7 @@ mod tests {
             state.record_subscription_state(
                 SUB_KEY,
                 subscription_id,
-                &[0x0001, 0x0002],
+                &vec1::vec1![0x0001, 0x0002],
                 tx,
                 response_tx,
                 state.client_rpc_endpoint,
@@ -1730,7 +1682,7 @@ mod tests {
         state.record_subscription_state(
             SUB_KEY,
             1,
-            &[0x0001],
+            &vec1::vec1![0x0001],
             &udp_tx,
             response_tx,
             local,
@@ -1742,7 +1694,7 @@ mod tests {
         state.record_subscription_state(
             SUB_KEY,
             2,
-            &[0x0002],
+            &vec1::vec1![0x0002],
             &tcp_tx,
             response_tx,
             local,
@@ -1791,6 +1743,136 @@ mod tests {
         assert!(
             tcp_rx.try_recv().is_err(),
             "TCP subscriber must not receive UDP event"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // SubscribeEventgroup ACK/NACK bookkeeping
+    // ------------------------------------------------------------------------
+
+    fn ack(eventgroup_id: u16) -> crate::wire::SdEntry {
+        crate::wire::SdEntry::subscribe_eventgroup_ack(
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+            SUB_KEY.major_version,
+            eventgroup_id,
+            3,
+            0,
+        )
+    }
+
+    fn nack(eventgroup_id: u16) -> crate::wire::SdEntry {
+        crate::wire::SdEntry::subscribe_eventgroup_nack(
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+            SUB_KEY.major_version,
+            eventgroup_id,
+            0,
+        )
+    }
+
+    /// Records a UDP subscription on the shared client RPC endpoint.
+    /// Returns its response receiver and the eventgroups it must send a
+    /// Subscribe for (those it is the first waiter of).
+    fn record_on_shared_endpoint(
+        state: &mut RuntimeState,
+        subscription_id: u64,
+        eventgroup_ids: &vec1::Vec1<u16>,
+        events_tx: &mpsc::Sender<crate::Event>,
+    ) -> (oneshot::Receiver<Result<u64>>, Vec<u16>) {
+        let (response_tx, response_rx) = oneshot::channel();
+        let to_subscribe = state.record_subscription_state(
+            SUB_KEY,
+            subscription_id,
+            eventgroup_ids,
+            events_tx,
+            response_tx,
+            state.client_rpc_endpoint,
+            false,
+            0,
+            Transport::Udp,
+        );
+        (response_rx, to_subscribe)
+    }
+
+    /// A NACK fails the whole subscription, so it must stop counting as a
+    /// waiter of its other eventgroups: the next subscriber of such an
+    /// eventgroup is the first waiter again and sends its own Subscribe.
+    #[test_log::test]
+    fn nack_releases_failed_subscription_as_waiter_of_other_eventgroups() {
+        let mut state = test_state();
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (mut failed_rx, _) =
+            record_on_shared_endpoint(&mut state, 7, &vec1::vec1![0x0001, 0x0002], &events_tx);
+
+        crate::runtime::sd::handle_subscribe_nack(&nack(0x0001), &mut state);
+        assert!(matches!(
+            failed_rx.try_recv(),
+            Ok(Err(crate::error::Error::SubscriptionRejected))
+        ));
+
+        let (_rx, to_subscribe) =
+            record_on_shared_endpoint(&mut state, 8, &vec1::vec1![0x0002], &events_tx);
+        assert_eq!(
+            to_subscribe,
+            vec![0x0002],
+            "the rejected subscription must not keep 0x0002 pending for the next subscriber"
+        );
+    }
+
+    /// A NACK for one subscription must leave a concurrent subscription of the
+    /// same service intact: it still completes on its own ACK and still
+    /// receives events, while the rejected subscription receives none.
+    #[test_log::test]
+    fn nack_leaves_concurrent_subscription_of_same_service_intact() {
+        let mut state = test_state();
+        let server: SocketAddrV4 = "127.0.0.1:30509".parse().unwrap();
+        discover_udp_service(&state, server);
+
+        let (rejected_tx, mut rejected_events) = mpsc::channel(16);
+        let (surviving_tx, mut surviving_events) = mpsc::channel(16);
+        let (mut rejected_rx, _) =
+            record_on_shared_endpoint(&mut state, 7, &vec1::vec1![0x0001, 0x0002], &rejected_tx);
+        let (mut surviving_rx, to_subscribe) =
+            record_on_shared_endpoint(&mut state, 8, &vec1::vec1![0x0002], &surviving_tx);
+        assert!(
+            to_subscribe.is_empty(),
+            "0x0002 is already pending, so no second Subscribe is needed"
+        );
+
+        crate::runtime::sd::handle_subscribe_nack(&nack(0x0001), &mut state);
+        assert!(matches!(
+            rejected_rx.try_recv(),
+            Ok(Err(crate::error::Error::SubscriptionRejected))
+        ));
+        assert!(
+            surviving_rx.try_recv().is_err(),
+            "the NACK of 0x0001 must not answer a subscription to 0x0002 only"
+        );
+
+        crate::runtime::sd::handle_subscribe_ack(&ack(0x0002), &mut state);
+        assert!(
+            matches!(surviving_rx.try_recv(), Ok(Ok(8))),
+            "the surviving subscription must complete on its own ACK"
+        );
+
+        crate::runtime::client::handle_incoming_notification(
+            &notification_header(0x8001),
+            bytes::Bytes::from_static(b"payload"),
+            server,
+            &state,
+            0,
+            Transport::Udp,
+        );
+        assert_eq!(
+            drain(&mut surviving_events),
+            1,
+            "surviving subscription receives the event"
+        );
+        assert_eq!(
+            drain(&mut rejected_events),
+            0,
+            "rejected subscription receives nothing"
         );
     }
 }
