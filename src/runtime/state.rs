@@ -49,6 +49,7 @@ use dashmap::DashMap;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::client::DroppedEventTracker;
 use super::command::ServiceRequest;
 use super::sd::Action;
 use crate::config::{MethodConfig, RuntimeConfig, Transport};
@@ -393,7 +394,16 @@ pub struct ClientSubscription {
     /// The connection key used for TCP subscriptions (0 = shared connection, >0 = dedicated)
     /// Used for routing: events from `conn_key=0` only go to subscriptions with `conn_key=0`
     pub(crate) tcp_conn_key: u64,
+    /// Events dropped because `events_tx` was full (shared UDP endpoint / TCP path)
+    pub(crate) dropped_events: DroppedEventTracker,
     // pub(crate) sd_endpoint: SocketAddr,
+}
+
+/// Static event listener (client-side, no SD)
+pub struct StaticListener {
+    pub(crate) events_tx: mpsc::Sender<crate::Event>,
+    /// Events dropped because `events_tx` was full
+    pub(crate) dropped_events: DroppedEventTracker,
 }
 
 /// Receiver task of a dedicated UDP subscription socket (client-side).
@@ -506,7 +516,7 @@ pub struct RuntimeState {
     /// Each subscription includes TTL expiration for cleanup per `feat_req_someipsd_445`
     pub(crate) server_subscribers: HashMap<SubscriberKey, Vec<ServerSubscription>>,
     /// Static event listeners (client-side, no SD)
-    pub(crate) static_listeners: HashMap<SubscriberKey, mpsc::Sender<crate::Event>>,
+    pub(crate) static_listeners: HashMap<SubscriberKey, StaticListener>,
     /// Pending RPC calls waiting for responses
     pub(crate) pending_calls: HashMap<CallKey, PendingCall>,
     /// Pending subscriptions waiting for ACK/NACK (single eventgroup subscriptions)
@@ -904,6 +914,7 @@ impl RuntimeState {
                 has_dedicated_socket,
                 tcp_conn_key,
                 transport,
+                dropped_events: DroppedEventTracker::default(),
             });
         }
 
@@ -1608,7 +1619,7 @@ mod tests {
             &notification_header(0x8001),
             bytes::Bytes::from_static(b"payload"),
             server,
-            &state,
+            &mut state,
             0,
             Transport::Udp,
         );
@@ -1655,7 +1666,7 @@ mod tests {
             &notification_header(0x8001),
             bytes::Bytes::from_static(b"payload"),
             server,
-            &state,
+            &mut state,
             conn_key,
             Transport::Tcp,
         );
@@ -1696,7 +1707,7 @@ mod tests {
             &notification_header(0x8001),
             bytes::Bytes::from_static(b"payload"),
             server,
-            &state,
+            &mut state,
             0,
             Transport::Udp,
         );
@@ -1762,7 +1773,7 @@ mod tests {
             message_type: crate::wire::MessageType::Notification,
             return_code: crate::ReturnCode::Ok,
         };
-        let notify = |state: &RuntimeState, from, transport| {
+        let notify = |state: &mut RuntimeState, from, transport| {
             crate::runtime::client::handle_incoming_notification(
                 &header,
                 bytes::Bytes::new(),
@@ -1773,7 +1784,7 @@ mod tests {
             );
         };
 
-        notify(&state, tcp, Transport::Tcp);
+        notify(&mut state, tcp, Transport::Tcp);
         assert!(
             tcp_rx.try_recv().is_ok(),
             "TCP subscriber must receive TCP event"
@@ -1783,7 +1794,7 @@ mod tests {
             "UDP subscriber must not receive TCP event"
         );
 
-        notify(&state, udp, Transport::Udp);
+        notify(&mut state, udp, Transport::Udp);
         assert!(
             udp_rx.try_recv().is_ok(),
             "UDP subscriber must receive UDP event"
@@ -1791,6 +1802,113 @@ mod tests {
         assert!(
             tcp_rx.try_recv().is_err(),
             "TCP subscriber must not receive UDP event"
+        );
+    }
+
+    /// A burst exceeding the event channel capacity of a shared-endpoint
+    /// subscription drops only the overflow: the drops are counted, and
+    /// delivery resumes (resetting the count) once the application drains.
+    #[test_log::test]
+    fn shared_endpoint_burst_drops_overflow_and_resumes_delivery() {
+        let mut state = test_state();
+        let server: SocketAddrV4 = "127.0.0.1:30509".parse().unwrap();
+        discover_udp_service(&state, server);
+
+        let (events_tx, mut events_rx) = mpsc::channel(2);
+        let (response_tx, _response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            SUB_KEY,
+            7,
+            &[0x0001],
+            &events_tx,
+            response_tx,
+            state.client_rpc_endpoint,
+            false,
+            0,
+            Transport::Udp,
+        );
+        let pending_drops = |state: &RuntimeState| {
+            state
+                .subscriptions
+                .get(&SUB_KEY)
+                .and_then(|subs| subs.first())
+                .map(|sub| sub.dropped_events.pending_drops())
+        };
+        let notify = |state: &mut RuntimeState| {
+            crate::runtime::client::handle_incoming_notification(
+                &notification_header(0x8001),
+                bytes::Bytes::from_static(b"payload"),
+                server,
+                state,
+                0,
+                Transport::Udp,
+            );
+        };
+
+        for _ in 0..5 {
+            notify(&mut state);
+        }
+        assert_eq!(
+            pending_drops(&state),
+            Some(3),
+            "overflow beyond capacity is counted"
+        );
+        assert_eq!(drain(&mut events_rx), 2, "channel holds its capacity");
+
+        notify(&mut state);
+        assert_eq!(drain(&mut events_rx), 1, "delivery resumes after the burst");
+        assert_eq!(
+            pending_drops(&state),
+            Some(0),
+            "resume resets the drop count"
+        );
+    }
+
+    /// Static listeners are keyed per eventgroup and the event header carries
+    /// only the service: an event reaches listeners of its own service and
+    /// no listener of another service.
+    #[test_log::test]
+    fn static_listener_receives_only_events_of_its_service() {
+        let mut state = test_state();
+        let server: SocketAddrV4 = "127.0.0.1:30509".parse().unwrap();
+        discover_udp_service(&state, server);
+
+        let listener_key = |service_id| SubscriberKey {
+            service_id,
+            instance_id: SUB_KEY.instance_id,
+            major_version: SUB_KEY.major_version,
+            eventgroup_id: 0x0001,
+        };
+        let (own_tx, mut own_rx) = mpsc::channel(4);
+        let (other_tx, mut other_rx) = mpsc::channel(4);
+        for (service_id, events_tx) in [(SUB_KEY.service_id, own_tx), (0x5678, other_tx)] {
+            state.static_listeners.insert(
+                listener_key(service_id),
+                StaticListener {
+                    events_tx,
+                    dropped_events: DroppedEventTracker::default(),
+                },
+            );
+        }
+
+        crate::runtime::client::handle_incoming_notification(
+            &notification_header(0x8001),
+            bytes::Bytes::from_static(b"payload"),
+            server,
+            &mut state,
+            0,
+            Transport::Udp,
+        );
+
+        assert_eq!(
+            drain(&mut own_rx),
+            1,
+            "listener of the notifying service receives the event"
+        );
+        assert_eq!(
+            drain(&mut other_rx),
+            0,
+            "listener of another service receives nothing"
         );
     }
 }
