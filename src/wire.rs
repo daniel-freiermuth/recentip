@@ -462,15 +462,45 @@ impl Header {
     }
 }
 
+/// Client ID header field. Any `u16` is a valid wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientId(pub u16);
+
+/// Session ID header field. `0x0000` means session handling is disabled (`feat_req_someip_700`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionId(pub u16);
+
+/// The four 16-bit identifiers of a SOME/IP header, passed by field name so that
+/// identifiers of the same width cannot be transposed positionally.
+///
+/// Fields hold raw wire values: responses echo whatever the request carried,
+/// including reserved IDs (`feat_req_someip_655`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageIds {
+    pub service_id: u16,
+    /// Method ID or Event ID
+    pub method_id: u16,
+    pub client_id: u16,
+    pub session_id: u16,
+}
+
+impl From<&Header> for MessageIds {
+    fn from(header: &Header) -> Self {
+        Self {
+            service_id: header.service_id,
+            method_id: header.method_id,
+            client_id: header.client_id,
+            session_id: header.session_id,
+        }
+    }
+}
+
 /// Build a complete SOME/IP message (header + payload) in one allocation.
 ///
 /// This is the shared core for all message-building helpers (`build_request`,
 /// `build_fire_and_forget`, `build_response`, `build_notification`).
 pub fn build_someip_message(
-    service_id: u16,
-    method_id: u16,
-    client_id: u16,
-    session_id: u16,
+    ids: MessageIds,
     interface_version: u8,
     message_type: MessageType,
     return_code: ReturnCode,
@@ -480,11 +510,11 @@ pub fn build_someip_message(
     let mut buf = BytesMut::with_capacity(Header::SIZE + payload.len());
 
     let header = Header {
-        service_id,
-        method_id,
+        service_id: ids.service_id,
+        method_id: ids.method_id,
         length,
-        client_id,
-        session_id,
+        client_id: ids.client_id,
+        session_id: ids.session_id,
         protocol_version: PROTOCOL_VERSION,
         interface_version,
         message_type,
@@ -574,6 +604,18 @@ impl SdEntryType {
             _ => None,
         }
     }
+}
+
+/// The service-identifying fields of an SD entry, passed by field name so that
+/// `instance_id` cannot be transposed with an eventgroup ID or the service ID.
+///
+/// Fields hold raw wire values: SD entries may carry wildcards (instance 0xFFFF,
+/// major version 0xFF) and echo whatever a peer sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceInstanceIds {
+    pub service_id: u16,
+    pub instance_id: u16,
+    pub major_version: u8,
 }
 
 /// A parsed SD entry
@@ -712,18 +754,12 @@ impl SdEntry {
     }
 
     /// Create a `FindService` entry
-    pub const fn find_service(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
-        minor_version: u32,
-        ttl: u32,
-    ) -> Self {
+    pub const fn find_service(service: ServiceInstanceIds, minor_version: u32, ttl: u32) -> Self {
         Self {
             entry_type: SdEntryType::FindService,
-            service_id,
-            instance_id,
-            major_version,
+            service_id: service.service_id,
+            instance_id: service.instance_id,
+            major_version: service.major_version,
             ttl,
             minor_version,
             eventgroup_id: 0,
@@ -737,9 +773,7 @@ impl SdEntry {
 
     /// Create an `OfferService` entry
     pub const fn offer_service(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
+        service: ServiceInstanceIds,
         minor_version: u32,
         ttl: u32,
         option_index: u8,
@@ -747,9 +781,9 @@ impl SdEntry {
     ) -> Self {
         Self {
             entry_type: SdEntryType::OfferService,
-            service_id,
-            instance_id,
-            major_version,
+            service_id: service.service_id,
+            instance_id: service.instance_id,
+            major_version: service.major_version,
             ttl,
             minor_version,
             eventgroup_id: 0,
@@ -762,37 +796,22 @@ impl SdEntry {
     }
 
     /// Create a `StopOfferService` entry (`OfferService` with TTL=0)
-    pub const fn stop_offer_service(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
-        minor_version: u32,
-    ) -> Self {
-        Self::offer_service(
-            service_id,
-            instance_id,
-            major_version,
-            minor_version,
-            0,
-            0,
-            0,
-        )
+    pub const fn stop_offer_service(service: ServiceInstanceIds, minor_version: u32) -> Self {
+        Self::offer_service(service, minor_version, 0, 0, 0)
     }
 
     /// Create a `SubscribeEventgroup` entry
     pub const fn subscribe_eventgroup(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
+        service: ServiceInstanceIds,
         eventgroup_id: u16,
         ttl: u32,
         counter: u8,
     ) -> Self {
         Self {
             entry_type: SdEntryType::SubscribeEventgroup,
-            service_id,
-            instance_id,
-            major_version,
+            service_id: service.service_id,
+            instance_id: service.instance_id,
+            major_version: service.major_version,
             ttl,
             minor_version: 0,
             eventgroup_id,
@@ -804,24 +823,20 @@ impl SdEntry {
         }
     }
 
-    /// Create a `SubscribeEventgroupAck` entry
-    pub const fn subscribe_eventgroup_ack(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
-        eventgroup_id: u16,
-        ttl: u32,
-        counter: u8,
-    ) -> Self {
+    /// Create the `SubscribeEventgroupAck` answering `subscribe`.
+    ///
+    /// Service, instance, major version, eventgroup and counter are copied from
+    /// the `SubscribeEventgroup` entry being answered.
+    pub const fn subscribe_eventgroup_ack(subscribe: &Self, ttl: u32) -> Self {
         Self {
             entry_type: SdEntryType::SubscribeEventgroupAck,
-            service_id,
-            instance_id,
-            major_version,
+            service_id: subscribe.service_id,
+            instance_id: subscribe.instance_id,
+            major_version: subscribe.major_version,
             ttl,
             minor_version: 0,
-            eventgroup_id,
-            counter,
+            eventgroup_id: subscribe.eventgroup_id,
+            counter: subscribe.counter,
             index_1st_option: 0,
             index_2nd_option: 0,
             num_options_1: 0,
@@ -829,30 +844,11 @@ impl SdEntry {
         }
     }
 
-    /// Create a `SubscribeEventgroupNack` entry (TTL=0 indicates rejection)
+    /// Create the `SubscribeEventgroupNack` answering `subscribe` (an Ack with TTL=0)
     ///
     /// Per `feat_req_someipsd_1137`: Respond with `SubscribeEventgroupNack` for invalid subscribe
-    pub const fn subscribe_eventgroup_nack(
-        service_id: u16,
-        instance_id: u16,
-        major_version: u8,
-        eventgroup_id: u16,
-        counter: u8,
-    ) -> Self {
-        Self {
-            entry_type: SdEntryType::SubscribeEventgroupAck, // Same type, TTL=0 indicates NACK
-            service_id,
-            instance_id,
-            major_version,
-            ttl: 0, // TTL=0 indicates NACK
-            minor_version: 0,
-            eventgroup_id,
-            counter,
-            index_1st_option: 0,
-            index_2nd_option: 0,
-            num_options_1: 0,
-            num_options_2: 0,
-        }
+    pub const fn subscribe_eventgroup_nack(subscribe: &Self) -> Self {
+        Self::subscribe_eventgroup_ack(subscribe, 0)
     }
 }
 
@@ -1177,6 +1173,12 @@ impl SdMessage {
 mod tests {
     use super::*;
 
+    const TEST_SERVICE: ServiceInstanceIds = ServiceInstanceIds {
+        service_id: 0x1234,
+        instance_id: 0x0001,
+        major_version: 1,
+    };
+
     #[test_log::test]
     fn test_header_roundtrip() {
         let header = Header {
@@ -1202,7 +1204,7 @@ mod tests {
 
     #[test_log::test]
     fn test_sd_entry_roundtrip() {
-        let entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
 
         let mut buf = BytesMut::new();
         entry.serialize(&mut buf);
@@ -1243,9 +1245,7 @@ mod tests {
             port: 30501,
             protocol: L4Protocol::Udp,
         });
-        msg.add_entry(SdEntry::offer_service(
-            0x1234, 0x0001, 1, 0, 3600, opt_idx, 1,
-        ));
+        msg.add_entry(SdEntry::offer_service(TEST_SERVICE, 0, 3600, opt_idx, 1));
 
         let bytes = msg.serialize(1);
 
@@ -1266,7 +1266,7 @@ mod tests {
             port: 30501,
             protocol: L4Protocol::Udp,
         });
-        let entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, opt_idx, 1);
+        let entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, opt_idx, 1);
 
         let endpoint = msg.get_udp_endpoint(&entry);
         assert_eq!(
@@ -1296,7 +1296,7 @@ mod tests {
         // Entry with two option runs:
         // - First run: option 0 (multicast)
         // - Second run: option 1 (UDP endpoint)
-        let mut entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let mut entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
         entry.index_2nd_option = 1;
         entry.num_options_2 = 1;
 
@@ -1326,7 +1326,7 @@ mod tests {
         });
 
         // First run has UDP, second run has TCP
-        let mut entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let mut entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
         entry.index_2nd_option = 1;
         entry.num_options_2 = 1;
 
@@ -1354,7 +1354,7 @@ mod tests {
             port: 30490,
         });
 
-        let entry = SdEntry::offer_service(0x1234, 0x0001, 1, 0, 3600, 0, 1);
+        let entry = SdEntry::offer_service(TEST_SERVICE, 0, 3600, 0, 1);
 
         assert!(msg.get_udp_endpoint(&entry).is_none());
         assert!(msg.get_tcp_endpoint(&entry).is_none());

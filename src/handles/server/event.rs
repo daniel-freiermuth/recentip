@@ -161,7 +161,7 @@ impl EventHandle {
                     .iter()
                     .map(crate::EventgroupId::value)
                     .collect(),
-                event_id: self.event_id.value(),
+                event_id: self.event_id,
                 payload: bytes::Bytes::copy_from_slice(payload),
             })
             .await

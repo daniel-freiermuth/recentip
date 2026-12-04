@@ -63,6 +63,10 @@ Implementation approach:
 - [ ] Investigate `feat_req_someip_700` - do we support disabled session handling?
 - [ ] Test: StopSubscribe session regression triggers reboot detection
 
+### Validated newtypes in runtime state keys
+- [ ] `ServiceKey`/`SubscriberKey`/`PendingSubscriptionKey`/`MultiEventgroupSubscriptionKey`/`CallKey` (src/runtime/state.rs) store raw `u16`; SD builders take `ServiceKey`/`wire::ServiceInstanceIds` (named raw fields), so validation is not carried past the API edge
+- [ ] Decide first: what happens to inbound SD entries carrying IDs the validated newtypes reject (service 0x0000/0xFFFF, eventgroup 0x0000/0xFFFF, instance 0x0000) — drop, NACK, or keep a raw wire type
+
 ---
 
 ## Next Steps

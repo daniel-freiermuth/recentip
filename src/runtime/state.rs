@@ -101,6 +101,16 @@ impl ServiceKey {
     }
 }
 
+impl From<ServiceKey> for crate::wire::ServiceInstanceIds {
+    fn from(key: ServiceKey) -> Self {
+        Self {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major_version: key.major_version,
+        }
+    }
+}
+
 /// Key for tracking server-side subscribers
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriberKey {
@@ -489,10 +499,8 @@ pub struct MultiEventgroupSubscription {
 /// Pending server response (server-side) - holds context to send response back
 #[derive(Debug, Clone)]
 pub struct PendingServerResponse {
-    pub(crate) service_id: u16,
-    pub(crate) method_id: u16,
-    pub(crate) client_id: u16,
-    pub(crate) session_id: u16,
+    /// Header identifiers of the request, echoed in the response (`feat_req_someip_655`)
+    pub(crate) request_ids: crate::wire::MessageIds,
     pub(crate) interface_version: u8,
     pub(crate) client_addr: SocketAddrV4,
     /// Whether this method uses EXCEPTION (0x81) for errors instead of RESPONSE (0x80)
@@ -1106,7 +1114,17 @@ mod tests {
 
         for target in [client_a, client_b] {
             let mut ack = SdMessage::new(state.sd_flags(true));
-            ack.add_entry(SdEntry::subscribe_eventgroup_ack(0x1234, 1, 1, 1, 3, 0));
+            let subscribe = SdEntry::subscribe_eventgroup(
+                crate::wire::ServiceInstanceIds {
+                    service_id: 0x1234,
+                    instance_id: 1,
+                    major_version: 1,
+                },
+                1,
+                3,
+                0,
+            );
+            ack.add_entry(SdEntry::subscribe_eventgroup_ack(&subscribe, subscribe.ttl));
             state.queue_unicast_sd(ack, target);
         }
 
@@ -1186,14 +1204,9 @@ mod tests {
     }
 
     fn ack(eventgroup_id: u16) -> crate::wire::SdEntry {
-        crate::wire::SdEntry::subscribe_eventgroup_ack(
-            SUB_KEY.service_id,
-            SUB_KEY.instance_id,
-            SUB_KEY.major_version,
-            eventgroup_id,
-            3,
-            0,
-        )
+        let subscribe =
+            crate::wire::SdEntry::subscribe_eventgroup(SUB_KEY.into(), eventgroup_id, 3, 0);
+        crate::wire::SdEntry::subscribe_eventgroup_ack(&subscribe, subscribe.ttl)
     }
 
     fn record(state: &mut RuntimeState, eventgroup_ids: &[u16]) -> oneshot::Receiver<Result<u64>> {

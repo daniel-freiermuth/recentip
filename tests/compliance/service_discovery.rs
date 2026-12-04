@@ -290,6 +290,87 @@ fn sd_stop_offer_on_drop() {
     assert!(*executed.lock().unwrap(), "Test should have executed");
 }
 
+/// feat_req_someipsd_47: StopOffer uses TTL=0
+///
+/// Shutting down the runtime while an offering is still alive must announce
+/// a StopOffer (OfferService with TTL=0) for that service on the SD multicast group.
+#[test_log::test]
+fn sd_stop_offer_on_runtime_shutdown() {
+    use bytes::Bytes;
+    use recentip::wire::{Header, SD_METHOD_ID, SD_SERVICE_ID, SdEntryType, SdMessage};
+
+    covers!(feat_req_someipsd_47);
+
+    const INSTANCE_ID: u16 = 0x0042;
+
+    let stop_offers = Arc::new(Mutex::new(Vec::new()));
+    let stop_offers_clone = Arc::clone(&stop_offers);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::start_turmoil_runtime("server").await;
+        let offering = runtime
+            .offer(VERSIONED_SERVICE_ID, InstanceId::Id(INSTANCE_ID))
+            .version(VERSIONED_SERVICE_VERSION.0, VERSIONED_SERVICE_VERSION.1)
+            .udp()
+            .start()
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Offering is still alive: only the runtime shutdown can emit the StopOffer.
+        runtime.shutdown().await;
+        drop(offering);
+        Ok(())
+    });
+
+    sim.client("observer", async move {
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+
+        let mut buf = [0u8; 1500];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Ok((len, _))) =
+            tokio::time::timeout_at(deadline, sd_socket.recv_from(&mut buf)).await
+        {
+            let mut bytes = Bytes::copy_from_slice(&buf[..len]);
+            let Some(header) = Header::parse(&mut bytes) else {
+                continue;
+            };
+            if header.service_id != SD_SERVICE_ID || header.method_id != SD_METHOD_ID {
+                continue;
+            }
+            let Some(sd_msg) = SdMessage::parse(&mut bytes) else {
+                continue;
+            };
+            stop_offers_clone.lock().unwrap().extend(
+                sd_msg
+                    .entries
+                    .into_iter()
+                    .filter(|e| e.entry_type == SdEntryType::OfferService && e.ttl == 0),
+            );
+        }
+        Ok(())
+    });
+
+    sim.run().unwrap();
+
+    let stop_offers = stop_offers.lock().unwrap();
+    assert_eq!(
+        stop_offers.len(),
+        1,
+        "Expected exactly one StopOffer on shutdown, got {stop_offers:?}"
+    );
+    let stop_offer = &stop_offers[0];
+    assert_eq!(stop_offer.service_id, VERSIONED_SERVICE_ID);
+    assert_eq!(stop_offer.instance_id, INSTANCE_ID);
+    assert_eq!(stop_offer.major_version, VERSIONED_SERVICE_VERSION.0);
+    assert_eq!(stop_offer.minor_version, VERSIONED_SERVICE_VERSION.1);
+}
+
 // ============================================================================
 // MULTIPLE SERVICES
 // ============================================================================

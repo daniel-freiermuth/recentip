@@ -66,7 +66,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Result;
 use crate::runtime::state::ServiceKey;
-use crate::{InstanceId, MajorVersion, OfferedEndpoints, ServiceId};
+use crate::{EventId, InstanceId, MajorVersion, MethodId, OfferedEndpoints, ServiceId};
 
 /// Commands sent from handles to the runtime task
 pub enum Command {
@@ -104,7 +104,7 @@ pub enum Command {
         service_id: ServiceId,
         /// Interface version for the header (the service's major version)
         interface_version: u8,
-        method_id: u16,
+        method_id: MethodId,
         payload: Bytes,
         response: oneshot::Sender<Result<crate::Response>>,
         /// Target endpoint (resolved by proxy during discovery)
@@ -117,7 +117,7 @@ pub enum Command {
         service_id: ServiceId,
         /// Interface version for the header (the service's major version)
         interface_version: u8,
-        method_id: u16,
+        method_id: MethodId,
         payload: Bytes,
         /// Target endpoint (resolved by proxy during discovery)
         target_endpoint: SocketAddrV4,
@@ -157,7 +157,7 @@ pub enum Command {
         major_version: u8,
         /// Target eventgroups (the event may belong to multiple)
         eventgroup_ids: Vec<u16>,
-        event_id: u16,
+        event_id: EventId,
         payload: Bytes,
     },
     /// Shutdown the runtime

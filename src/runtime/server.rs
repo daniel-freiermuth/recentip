@@ -68,8 +68,8 @@ use crate::config::RuntimeConfig;
 use crate::error::{Error, Result};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
 use crate::tcp::{ServerTcpMessage, TcpServer};
-use crate::wire::{Header, MessageType};
-use crate::{InstanceId, ReturnCode, ServiceId};
+use crate::wire::{ClientId, Header, MessageIds, MessageType, SessionId};
+use crate::{EventId, InstanceId, ReturnCode, ServiceId};
 
 // ============================================================================
 // ASYNC COMMAND HANDLERS (NEED SOCKET CREATION)
@@ -473,7 +473,7 @@ pub fn handle_notify(
     instance_id: InstanceId,
     major_version: u8,
     eventgroup_ids: &[u16],
-    event_id: u16,
+    event_id: EventId,
     payload: &Bytes,
     state: &RuntimeState,
     actions: &mut Vec<Action>,
@@ -510,10 +510,10 @@ pub fn handle_notify(
         // Note: If SOME/IP-TP is ever needed for large events, session handling
         // becomes mandatory (feat_req_someiptp_762) and this must change.
         let notification_data = build_notification(
-            service_id.value(),
+            service_id,
             event_id,
-            state.client_id,
-            0, // No session handling for events (see comment above)
+            ClientId(state.client_id),
+            SessionId(0), // No session handling for events (see comment above)
             major_version,
             payload,
         );
@@ -586,10 +586,7 @@ pub fn handle_incoming_request(
             from
         );
         let response_data = build_response(
-            header.service_id,
-            header.method_id,
-            header.client_id,
-            header.session_id,
+            MessageIds::from(header),
             header.interface_version,
             ReturnCode::UnknownService,
             &[],
@@ -614,10 +611,7 @@ pub fn handle_incoming_request(
 
         // Send E_MALFORMED_MESSAGE (0x09) response
         let response_data = build_response(
-            header.service_id,
-            header.method_id,
-            header.client_id,
-            header.session_id,
+            MessageIds::from(header),
             header.interface_version,
             ReturnCode::MalformedMessage, // method_id field contains an event ID
             &[],
@@ -646,10 +640,7 @@ pub fn handle_incoming_request(
 
         // Send E_WRONG_INTERFACE_VERSION (0x08) response
         let response_data = build_response(
-            header.service_id,
-            header.method_id,
-            header.client_id,
-            header.session_id,
+            MessageIds::from(header),
             header.interface_version, // Echo back the client's interface version
             ReturnCode::WrongInterfaceVersion,
             &[],
@@ -684,10 +675,7 @@ pub fn handle_incoming_request(
     {
         // Track this pending response - will be polled in the main loop
         let context = PendingServerResponse {
-            service_id: header.service_id,
-            method_id: header.method_id,
-            client_id: header.client_id,
-            session_id: header.session_id,
+            request_ids: MessageIds::from(header),
             interface_version: header.interface_version,
             client_addr: from,
             uses_exception,
@@ -757,10 +745,7 @@ pub fn handle_incoming_fire_forget(
 /// - `feat_req_someip_106`: EXCEPTION (0x81) is optional and must be configured per-method
 /// - `feat_req_someip_107`: Receiving errors on both 0x80 and 0x81 must be supported
 pub fn build_response(
-    service_id: u16,
-    method_id: u16,
-    client_id: u16,
-    session_id: u16,
+    request_ids: MessageIds,
     interface_version: u8,
     return_code: ReturnCode,
     payload: &[u8],
@@ -776,10 +761,7 @@ pub fn build_response(
     };
 
     crate::wire::build_someip_message(
-        service_id,
-        method_id,
-        client_id,
-        session_id,
+        request_ids,
         interface_version,
         message_type,
         return_code,
@@ -789,18 +771,20 @@ pub fn build_response(
 
 /// Build a SOME/IP notification (event) message
 pub fn build_notification(
-    service_id: u16,
-    event_id: u16,
-    client_id: u16,
-    session_id: u16,
+    service_id: ServiceId,
+    event_id: EventId,
+    client_id: ClientId,
+    session_id: SessionId,
     interface_version: u8,
     payload: &[u8],
 ) -> Bytes {
     crate::wire::build_someip_message(
-        service_id,
-        event_id, // Event ID goes in method_id field
-        client_id,
-        session_id,
+        MessageIds {
+            service_id: service_id.value(),
+            method_id: event_id.value(), // Event ID goes in method_id field
+            client_id: client_id.0,
+            session_id: session_id.0,
+        },
         interface_version,
         MessageType::Notification,
         ReturnCode::Ok,

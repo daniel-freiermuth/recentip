@@ -111,9 +111,7 @@ pub async fn handle_subscribe_tcp<T: TcpStream>(
 
     // Build the Subscribe SD message
     let msg = build_subscribe_message_multi(
-        service_id.value(),
-        instance_id.value(),
-        major_version,
+        key,
         &eventgroup_ids,
         endpoint_for_subscribe,
         endpoint_for_subscribe.port(),
