@@ -345,7 +345,14 @@ fn complete_udp_subscription(
     has_dedicated_socket: bool,
     sd_endpoint: SocketAddrV4,
 ) {
-    let eventgroups_to_subscribe = state.record_subscription_state(
+    // `handle_subscribe_udp` assigns the shared RPC endpoint only to a service
+    // that does not use it yet: as its first subscription, or through
+    // `find_reusable_subscription_endpoint` / `find_existing_port_for_spec`,
+    // which skip ports the service is registered on. So an RPC endpoint here is
+    // new to the server for this service.
+    let rpc_endpoint_new_for_service = endpoint.port() == state.client_rpc_endpoint.port();
+
+    let first_waiter_eventgroups = state.record_subscription_state(
         key,
         subscription_id,
         eventgroup_ids,
@@ -356,6 +363,25 @@ fn complete_udp_subscription(
         0,
         Transport::Udp,
     );
+
+    // The first-waiter result only de-duplicates Subscribes for an endpoint the
+    // server already knows for this service. Otherwise the server must learn
+    // the endpoint even while another subscription to the same eventgroup
+    // awaits its ACK, or this subscription never receives events:
+    // - a freshly spawned dedicated socket delivers only to this subscription;
+    // - the shared RPC endpoint, when this service does not use it yet (e.g.
+    //   the first subscription sits on a dedicated fixed-port socket), routes
+    //   per service to all non-dedicated subscriptions.
+    // Another service's dedicated socket must not be advertised here: its
+    // receive task forwards every datagram into that service's subscription.
+    // Taking over such a port misroutes events whether or not a Subscribe is
+    // sent (pre-existing endpoint-reuse defect, see TODO.md backlog); the
+    // first-waiter gate cannot fix it.
+    let eventgroups_to_subscribe = if has_dedicated_socket || rpc_endpoint_new_for_service {
+        eventgroup_ids.to_vec()
+    } else {
+        first_waiter_eventgroups
+    };
 
     if !eventgroups_to_subscribe.is_empty() {
         tracing::debug!(
