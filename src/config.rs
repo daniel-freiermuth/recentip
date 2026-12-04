@@ -43,7 +43,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
-use tracing::warn;
 
 // ============================================================================
 // VALIDATED ADDRESS TYPES
@@ -269,23 +268,6 @@ pub const DEFAULT_TTL: u32 = 3600;
 ///
 /// See: `feat_req_someipsd_431`
 pub const SD_TTL_INFINITE: u32 = 0xFF_FFFF;
-
-/// Clamp a TTL value to the 24-bit maximum, logging a warning if truncation occurs.
-///
-/// SOME/IP-SD uses 24-bit TTL fields. Values exceeding 0xFFFFFF would be silently
-/// truncated during serialization, potentially causing service announcements to
-/// be misinterpreted as stop/nack messages (TTL=0).
-pub fn clamp_ttl_to_24bit(ttl: u32, field_name: &str) -> u32 {
-    if ttl > SD_TTL_INFINITE {
-        warn!(
-            "{} value {} exceeds 24-bit maximum ({}), clamping to SD_TTL_INFINITE",
-            field_name, ttl, SD_TTL_INFINITE
-        );
-        SD_TTL_INFINITE
-    } else {
-        ttl
-    }
-}
 
 /// Default TTL for `OfferService` entries in seconds (1 hour).
 pub const DEFAULT_OFFER_TTL: u32 = 3600;
@@ -804,22 +786,6 @@ mod tests {
 
     fn tcp_ep(port: u16) -> std::net::SocketAddrV4 {
         std::net::SocketAddrV4::new(any_ip(), port + 1000)
-    }
-
-    // ========================================================================
-    // TTL tests
-    // ========================================================================
-
-    #[test]
-    fn test_ttl_clamping_to_24bit_max() {
-        // Values within 24-bit range should pass through unchanged
-        assert_eq!(clamp_ttl_to_24bit(0, "test"), 0);
-        assert_eq!(clamp_ttl_to_24bit(3600, "test"), 3600);
-        assert_eq!(clamp_ttl_to_24bit(SD_TTL_INFINITE, "test"), SD_TTL_INFINITE);
-
-        // Values exceeding 24-bit max should be clamped to SD_TTL_INFINITE
-        assert_eq!(clamp_ttl_to_24bit(0x01_00_00_00, "test"), SD_TTL_INFINITE);
-        assert_eq!(clamp_ttl_to_24bit(u32::MAX, "test"), SD_TTL_INFINITE);
     }
 
     // ========================================================================
