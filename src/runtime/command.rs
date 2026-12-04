@@ -227,6 +227,18 @@ pub enum ServiceAvailability {
     },
 }
 
+/// Application reply to a server-side method call.
+///
+/// Kept separate from [`crate::error::Error`]: a refusal is a domain outcome
+/// carrying the wire return code, not an infrastructure failure.
+#[derive(Debug)]
+pub enum ServerReply {
+    /// Successful response payload (return code `E_OK`).
+    Ok(Bytes),
+    /// Application refused the call with the given return code.
+    Refused(crate::ApplicationError),
+}
+
 /// Service request (for offerings)
 pub enum ServiceRequest {
     MethodCall {
@@ -234,7 +246,7 @@ pub enum ServiceRequest {
         payload: Bytes,
         client: SocketAddrV4,
         transport: crate::config::Transport,
-        response: oneshot::Sender<Result<Bytes>>,
+        response: oneshot::Sender<ServerReply>,
     },
     FireForget {
         method_id: u16,
