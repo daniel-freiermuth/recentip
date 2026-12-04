@@ -89,7 +89,7 @@ fn discover_failure_reports_caller_location() {
         .build()
         .expect("runtime");
     let expected = format!("{}:{}", file!(), line!() + 1);
-    let fut = discover(std::future::ready(Err(recentip::Error::ServiceUnavailable)));
+    let fut = discover(std::future::ready(Err(recentip::Error::NotAvailable)));
     let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(fut)))
     else {
         panic!("discover must panic when the service is unavailable");
