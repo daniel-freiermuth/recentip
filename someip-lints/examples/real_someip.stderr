@@ -1,0 +1,15 @@
+warning: Runtime `someip` is dropped without calling `.shutdown().await`
+  --> $DIR/real_someip.rs:5:5
+   |
+LL | /     let someip = recentip::configure()
+LL | |         .sd_multicast_group("239.255.0.1".parse()?)
+LL | |         .sd_unicast("127.0.0.1".parse()?)
+LL | |         .start()
+LL | |         .await?;
+   | |________________^
+   |
+   = help: call `runtime.shutdown().await` before dropping to ensure pending RPC responses are sent. Alternatively, enable the `strict-shutdown` feature to panic on drop without shutdown.
+   = note: `#[warn(runtime_shutdown_required)]` on by default
+
+warning: 1 warning emitted
+

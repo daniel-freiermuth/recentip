@@ -10,7 +10,7 @@
 //!
 //! ## Available Lints
 //!
-//! - `runtime_shutdown_required`: Warns when `Runtime` is used without calling `shutdown()`
+//! - `runtime_shutdown_required`: Warns when `SomeIp` is used without calling `shutdown()`
 
 extern crate rustc_errors;
 extern crate rustc_hir;
@@ -22,7 +22,7 @@ extern crate rustc_span;
 
 use rustc_hir::def_id::LocalDefId;
 use rustc_hir::intravisit::{walk_body, walk_expr, Visitor};
-use rustc_hir::{Expr, ExprKind, HirId, LetStmt, PatKind, QPath};
+use rustc_hir::{Expr, ExprKind, HirId, LetStmt, LocalSource, PatKind, QPath};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_middle::ty::{Ty, TyKind};
 use rustc_lint_defs::declare_lint_pass;
@@ -46,12 +46,12 @@ pub fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint
 rustc_lint_defs::declare_lint! {
     /// ### What it does
     ///
-    /// Checks for `someip_runtime::Runtime` variables that are not explicitly
+    /// Checks for `recentip::SomeIp` variables that are not explicitly
     /// shut down by calling `.shutdown().await`.
     ///
     /// ### Why is this bad?
     ///
-    /// Dropping a `Runtime` without calling `shutdown()` may cause pending RPC
+    /// Dropping a `SomeIp` without calling `shutdown()` may cause pending RPC
     /// responses to be lost. The runtime task may be terminated before outgoing
     /// messages have been sent.
     ///
@@ -83,7 +83,7 @@ rustc_lint_defs::declare_lint! {
     /// ```
     pub RUNTIME_SHUTDOWN_REQUIRED,
     Warn,
-    "someip_runtime::Runtime should be explicitly shut down with .shutdown().await"
+    "recentip::SomeIp should be explicitly shut down with .shutdown().await"
 }
 
 declare_lint_pass!(RuntimeShutdownRequired => [RUNTIME_SHUTDOWN_REQUIRED]);
@@ -119,24 +119,13 @@ impl<'a, 'tcx> RuntimeUsageVisitor<'a, 'tcx> {
         }
     }
 
-    /// Check if a type is the someip_runtime::Runtime type (not RuntimeConfig, etc.)
+    /// Check if a type is the `recentip::SomeIp` runtime handle.
+    ///
+    /// Matches the item name exactly, so `SomeIpBuilder` and unrelated types
+    /// named `Runtime` (e.g. `tokio::runtime::Runtime`) are not flagged.
     fn is_runtime_type(&self, ty: Ty<'tcx>) -> bool {
         if let TyKind::Adt(adt_def, _) = ty.kind() {
-            let type_name = self.cx.tcx.def_path_str(adt_def.did());
-            // Must be exactly "Runtime" (with possible generic args), not RuntimeConfig, etc.
-            // The type path will be something like "someip_runtime::runtime::Runtime"
-            // or just "Runtime<...>" in the crate itself
-            let is_exact_runtime = type_name.ends_with("::Runtime")
-                || type_name == "Runtime"
-                || type_name.ends_with("::Runtime<_, _, _>")
-                || type_name.starts_with("Runtime<");
-
-            // Exclude RuntimeConfig, RuntimeBuilder, etc.
-            let is_excluded = type_name.contains("RuntimeConfig")
-                || type_name.contains("RuntimeBuilder")
-                || type_name.contains("RuntimeInner");
-
-            is_exact_runtime && !is_excluded
+            self.cx.tcx.item_name(adt_def.did()).as_str() == "SomeIp"
         } else {
             false
         }
@@ -188,7 +177,13 @@ impl<'a, 'tcx> Visitor<'tcx> for RuntimeUsageVisitor<'a, 'tcx> {
     }
 
     fn visit_local(&mut self, local: &'tcx LetStmt<'tcx>) {
-        // Check if this is a let binding of a Runtime type
+        // Check if this is a user-written let binding of a Runtime type.
+        // Async-fn lowering re-binds by-value parameters (e.g. `self` in
+        // `SomeIp::shutdown`) with `LocalSource::AsyncFn`; those are not drops
+        // the user wrote, and sync-fn parameters are not checked either.
+        if !matches!(local.source, LocalSource::Normal) {
+            return;
+        }
         if let Some(init) = local.init {
             let ty = self.cx.typeck_results().expr_ty(init);
             if self.is_runtime_type(ty) {
@@ -284,5 +279,13 @@ mod tests {
             env!("CARGO_CRATE_NAME"),
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui"),
         );
+    }
+
+    /// Runs the lint on code that uses the real `recentip::SomeIp`, so a
+    /// rename of the handle cannot silently disable the lint.
+    #[test]
+    fn real_someip_example() {
+        ensure_toolchain_library();
+        dylint_testing::ui_test_example(env!("CARGO_CRATE_NAME"), "real_someip");
     }
 }
