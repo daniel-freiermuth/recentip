@@ -1221,6 +1221,32 @@ mod tests {
         );
     }
 
+    /// Record a single-eventgroup UDP subscription of `key` on `endpoint`, as
+    /// `handle_subscribe_udp` does once it has chosen the endpoint.
+    fn record_udp(
+        state: &mut RuntimeState,
+        key: ServiceKey,
+        subscription_id: u64,
+        eventgroup_id: u16,
+        endpoint: SocketAddrV4,
+        has_dedicated_socket: bool,
+    ) -> oneshot::Receiver<Result<u64>> {
+        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (response_tx, response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            key,
+            subscription_id,
+            &[eventgroup_id],
+            &events_tx,
+            response_tx,
+            endpoint,
+            has_dedicated_socket,
+            0,
+            Transport::Udp,
+        );
+        response_rx
+    }
+
     /// Dropping the last UDP subscription on a port must release the port from
     /// the endpoint registry; otherwise a later fixed-port UDP subscription
     /// would "reuse" a socket that no longer exists.
@@ -1267,21 +1293,16 @@ mod tests {
     fn unsubscribing_one_major_version_keeps_endpoint_of_another() {
         let mut state = test_state();
         let _response_rx = record(&mut state, &[0x0010]);
-        let (events_tx, _events_rx) = mpsc::channel(1);
-        let (response_tx, _other_major_response_rx) = oneshot::channel();
-        state.record_subscription_state(
+        let _other_major_response_rx = record_udp(
+            &mut state,
             ServiceKey {
                 major_version: 2,
                 ..SUB_KEY
             },
             8,
-            &[0x0010],
-            &events_tx,
-            response_tx,
+            0x0010,
             SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, SUB_PORT),
             false,
-            0,
-            Transport::Udp,
         );
         state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
 
@@ -1304,34 +1325,17 @@ mod tests {
     fn unsubscribing_dedicated_socket_owner_releases_port_shared_by_other_major() {
         let mut state = test_state();
         let port_endpoint = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, SUB_PORT);
-        let (owner_events_tx, _owner_events_rx) = mpsc::channel(1);
-        let (owner_response_tx, _owner_response_rx) = oneshot::channel();
-        state.record_subscription_state(
-            SUB_KEY,
-            7,
-            &[0x0010],
-            &owner_events_tx,
-            owner_response_tx,
-            port_endpoint,
-            true,
-            0,
-            Transport::Udp,
-        );
-        let (events_tx, _events_rx) = mpsc::channel(1);
-        let (response_tx, _other_major_response_rx) = oneshot::channel();
-        state.record_subscription_state(
+        let _owner_response_rx = record_udp(&mut state, SUB_KEY, 7, 0x0010, port_endpoint, true);
+        let _other_major_response_rx = record_udp(
+            &mut state,
             ServiceKey {
                 major_version: 2,
                 ..SUB_KEY
             },
             8,
-            &[0x0010],
-            &events_tx,
-            response_tx,
+            0x0010,
             port_endpoint,
             false,
-            0,
-            Transport::Udp,
         );
         state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
 
@@ -1341,6 +1345,86 @@ mod tests {
             state.find_existing_port_for_spec(PortSpec::Fixed(SUB_PORT)),
             None,
             "port must be released once the subscription owning its socket is dropped"
+        );
+    }
+
+    /// Two subscriptions to the same eventgroup: the first shares the client RPC
+    /// port, the second bound a dedicated socket on a fixed port. Dropping the
+    /// second must release its own port, not decide by the first subscription's
+    /// endpoint; otherwise the next subscription with that fixed port fails with
+    /// `AddrInUse` although no socket is bound on the port anymore.
+    #[test_log::test]
+    fn unsubscribing_dedicated_second_subscriber_of_eventgroup_releases_its_port() {
+        let mut state = test_state();
+        let rpc_endpoint = state.client_rpc_endpoint;
+        let _first_response_rx = record_udp(&mut state, SUB_KEY, 6, 0x0010, rpc_endpoint, false);
+        let _response_rx = record_udp(
+            &mut state,
+            SUB_KEY,
+            7,
+            0x0010,
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, SUB_PORT),
+            true,
+        );
+        state.register_subscription_endpoint(
+            rpc_endpoint.port(),
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+        );
+        state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
+
+        unsubscribe(&mut state, 0x0010);
+
+        assert_eq!(
+            state.find_existing_port_for_spec(PortSpec::Fixed(SUB_PORT)),
+            None,
+            "port must be released once the subscription owning its socket is dropped"
+        );
+    }
+
+    /// Different services with the same instance ID share the client RPC port.
+    /// Dropping one service's subscription there must release the port for that
+    /// service although the other service still uses it; otherwise the
+    /// service's next subscription, which goes through endpoint reuse because the
+    /// service still has a subscription on a dedicated socket, skips the RPC port
+    /// and binds another socket.
+    #[test_log::test]
+    fn unsubscribing_releases_shared_port_still_used_by_another_service() {
+        let mut state = test_state();
+        let rpc_endpoint = state.client_rpc_endpoint;
+        let other_service = ServiceKey {
+            service_id: 0x5678,
+            ..SUB_KEY
+        };
+        let _response_rx = record_udp(&mut state, SUB_KEY, 7, 0x0010, rpc_endpoint, false);
+        let _dedicated_response_rx = record_udp(
+            &mut state,
+            SUB_KEY,
+            8,
+            0x0020,
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, SUB_PORT),
+            true,
+        );
+        let _other_service_response_rx =
+            record_udp(&mut state, other_service, 9, 0x0010, rpc_endpoint, false);
+        state.register_subscription_endpoint(
+            rpc_endpoint.port(),
+            SUB_KEY.service_id,
+            SUB_KEY.instance_id,
+        );
+        state.register_subscription_endpoint(SUB_PORT, SUB_KEY.service_id, SUB_KEY.instance_id);
+        state.register_subscription_endpoint(
+            rpc_endpoint.port(),
+            other_service.service_id,
+            other_service.instance_id,
+        );
+
+        unsubscribe(&mut state, 0x0010);
+
+        assert_eq!(
+            state.find_reusable_subscription_endpoint(SUB_KEY.service_id, SUB_KEY.instance_id),
+            Some(rpc_endpoint.port()),
+            "the client RPC port must be reusable by the service whose subscription on it was dropped"
         );
     }
 
