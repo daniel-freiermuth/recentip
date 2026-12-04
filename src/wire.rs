@@ -1054,6 +1054,13 @@ impl SdMessage {
         })
     }
 
+    /// Size in bytes of the serialized SD payload (see [`Self::serialize_payload`])
+    pub fn payload_len(&self) -> usize {
+        let entries_len = self.entries.len() * SdEntry::SIZE;
+        let options_len: usize = self.options.iter().map(SdOption::size).sum();
+        4 + 4 + entries_len + 4 + options_len
+    }
+
     /// Serialize to bytes (just the SD payload, without SOME/IP header)
     pub fn serialize_payload(&self) -> Bytes {
         let entries_len = self.entries.len() * SdEntry::SIZE;
