@@ -124,6 +124,8 @@ Items not yet scheduled:
 - The library has no call timeout: a TCP response never sent by a server (or a UDP response lost) leaves `proxy.call()` waiting forever. TCP requests that cannot be sent now fail their call (`client::fail_unsent_call`); UDP send failures still only log
 - After a TCP connection to a subscriber closes (reboot-triggered close, peer FIN/RST), nothing re-establishes the subscription: the client does not resubscribe, and the server accepts offer-triggered renewals for the old endpoint without checking that a TCP connection exists (`src/runtime/sd.rs` renew path), so the subscription never expires, never gets an event again, and every notify logs `No TCP connection for peer` (`src/tcp.rs`) at warn level. Spec path: NACK such a Subscribe, client restarts the TCP connection on NACK (feat_req_someipsd_869)
 - Two concurrent `find()` calls with the same criteria: `handle_find` (`src/runtime/client.rs`) inserts into `find_requests` keyed by the search key, so the second insert drops the first request's `notify` sender and the first `find()` returns `NotAvailable`. Keep a list of waiters per key and notify all of them
+- Concurrent UDP subscriptions to the same eventgroup (UDP analog of the TCP fix in `client_concurrent.rs`): the second gets its own dedicated socket, but `complete_udp_subscription` only sends a Subscribe for first waiters, so with an infinite subscribe TTL it never receives events, and its drop sends a StopSubscribe for an endpoint the server never had (server surfaces a spurious `ServiceEvent::Unsubscribe`)
+- Pending RPC calls are never failed when their TCP connection is lost (server close, `close_endpoints` on reboot/StopOffer); with no call timeout (see above) such a call waits forever. Fail the calls sent on a connection when it closes, as `client::fail_unsent_call` does for requests that could not be sent
 
 ---
 
@@ -131,7 +133,7 @@ Items not yet scheduled:
 
 | Category | Status |
 |----------|--------|
-| **Total tests** | 603 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
+| **Total tests** | 616 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
 | **Ignored (stubs)** | 9 TP tests, needs implementation |
 | **Ignored (design choice)** | 1 test (`subscribe_to_unknown_eventgroup_should_nack`) |
 | **Ignored (network)** | 1 test (`udp_events_real_network`) |

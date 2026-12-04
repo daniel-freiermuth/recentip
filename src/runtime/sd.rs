@@ -118,6 +118,13 @@ pub enum Action {
         /// and the TCP host are at different IPs) are handled correctly.
         client_endpoints: Vec<SocketAddrV4>,
     },
+    /// Close the client-side TCP connection a dropped subscription used, once no
+    /// subscription uses it any more. Identified by its `conn_key` and our local
+    /// address on it.
+    CloseTcpSubscriptionConnection {
+        conn_key: u64,
+        local_endpoint: SocketAddrV4,
+    },
 }
 
 // ============================================================================
@@ -352,7 +359,7 @@ pub fn handle_stop_offer(entry: &SdEntry, state: &mut RuntimeState, actions: &mu
         // Close any client subscriptions for this service
         // When the service goes away, subscription channels should close
         // so that subscription.next() returns None
-        state.subscriptions.remove(&key);
+        state.remove_client_subscriptions(key, |_| true, actions);
 
         let offered_tcp_endpoint = match service.offered_endpoints {
             OfferedEndpoints::TcpOnly(tcp) => Some(tcp),
@@ -823,7 +830,7 @@ pub fn handle_subscribe_ack(entry: &SdEntry, state: &mut RuntimeState) {
 }
 
 /// Handle a `SubscribeEventgroupNack`
-pub fn handle_subscribe_nack(entry: &SdEntry, state: &mut RuntimeState) {
+pub fn handle_subscribe_nack(entry: &SdEntry, state: &mut RuntimeState, actions: &mut Vec<Action>) {
     let key = ServiceKey {
         service_id: entry.service_id,
         instance_id: entry.instance_id,
@@ -863,9 +870,11 @@ pub fn handle_subscribe_nack(entry: &SdEntry, state: &mut RuntimeState) {
                 }
 
                 // Clean up any eventgroups that were already added to subscriptions
-                if let Some(subs) = state.subscriptions.get_mut(&key) {
-                    subs.retain(|s| s.subscription_id != pending.subscription_id);
-                }
+                state.remove_client_subscriptions(
+                    key,
+                    |s| s.subscription_id == pending.subscription_id,
+                    actions,
+                );
 
                 // Remove remaining pending subscriptions for other eventgroups of this subscription
                 for &eg_id in &multi_sub.eventgroup_ids {
@@ -892,9 +901,7 @@ pub fn handle_subscribe_nack(entry: &SdEntry, state: &mut RuntimeState) {
     }
 
     // Also remove the client subscriptions for this eventgroup if they were added
-    if let Some(subs) = state.subscriptions.get_mut(&key) {
-        subs.retain(|s| s.eventgroup_id != entry.eventgroup_id);
-    }
+    state.remove_client_subscriptions(key, |s| s.eventgroup_id == entry.eventgroup_id, actions);
 }
 
 // ============================================================================
