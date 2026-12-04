@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use crate::config::{RuntimeConfig, Transport};
 use crate::error::{Error, Result};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
-use crate::runtime::ServiceAvailability;
+use crate::runtime::ServiceFound;
 use crate::runtime::client::{handle_incoming_notification, handle_incoming_response};
 use crate::runtime::server::{handle_incoming_fire_forget, handle_incoming_request};
 use crate::runtime::{
@@ -645,7 +645,7 @@ async fn execute_action<U: UdpSocket, T: TcpStream>(
                 if !req_key.matches(found_key) {
                     return true;
                 }
-                let _ = request.notify.try_send(ServiceAvailability::Available {
+                let _ = request.notify.try_send(ServiceFound {
                     key: found_key,
                     offered_endpoints: endpoints.clone(),
                     sd_endpoint,

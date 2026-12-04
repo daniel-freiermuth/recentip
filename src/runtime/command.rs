@@ -68,7 +68,7 @@
 //! Command::Find {
 //!     service_id,
 //!     instance_id,
-//!     notify: mpsc::Sender<ServiceAvailability>,
+//!     notify: mpsc::Sender<ServiceFound>,
 //! }
 //! ```
 
@@ -88,7 +88,7 @@ pub enum Command {
         service_id: ServiceId,
         instance_id: InstanceId,
         major_version: MajorVersion,
-        notify: mpsc::Sender<ServiceAvailability>,
+        notify: mpsc::Sender<ServiceFound>,
     },
     /// Offer a service
     Offer {
@@ -217,14 +217,13 @@ pub enum SdEvent {
     ServiceExpired { service_id: u16, instance_id: u16 },
 }
 
-/// Service availability notification (internal, for find operations)
+/// Service found notification (internal, for find operations).
+/// "Not found" is signalled by the notify channel closing.
 #[derive(Debug, Clone)]
-pub enum ServiceAvailability {
-    Available {
-        key: ServiceKey,
-        offered_endpoints: OfferedEndpoints,
-        sd_endpoint: SocketAddrV4,
-    },
+pub struct ServiceFound {
+    pub key: ServiceKey,
+    pub offered_endpoints: OfferedEndpoints,
+    pub sd_endpoint: SocketAddrV4,
 }
 
 /// Service request (for offerings)
