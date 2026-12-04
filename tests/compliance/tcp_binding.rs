@@ -1511,6 +1511,203 @@ fn tcp_cleanup_on_server_stop_offer() {
     );
 }
 
+/// [feat_req_someip_680]: the server shall not stop the TCP connection when
+/// stopping all services the connection was used for, but give the client
+/// time to process the `StopOfferService` and close the connection itself
+/// ([feat_req_someip_678], [feat_req_someip_679]).
+///
+/// Lib-server, wire-client. The client connects to the offered TCP port, then
+/// the server drops its offering while its runtime keeps running. The
+/// connection must stay open after the `StopOfferService` arrives, but not
+/// forever: once the server's 5 s grace period has passed it closes the
+/// connection the client left open, so the connection is not leaked.
+#[test_log::test]
+fn server_keeps_tcp_connection_open_after_stop_offer() {
+    covers!(
+        feat_req_someip_678,
+        feat_req_someip_679,
+        feat_req_someip_680
+    );
+
+    const TCP_PORT: u16 = 30509;
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", || async {
+        let runtime = crate::helpers::turmoil_builder("server")
+            .preferred_transport(Transport::Tcp)
+            .start_turmoil()
+            .await
+            .unwrap();
+
+        let offering = runtime
+            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+            .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+            .tcp_port(TCP_PORT)
+            .start()
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tracing::info!("[server] Dropping the offering");
+        drop(offering);
+
+        // Keep the runtime alive while the client observes the connection.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Ok(())
+    });
+
+    sim.client("wire_client", async {
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let server_ip: std::net::Ipv4Addr = turmoil::lookup("server").to_string().parse().unwrap();
+        let mut stream = turmoil::net::TcpStream::connect((server_ip, TCP_PORT)).await?;
+        tracing::info!("[wire_client] Connected to {}:{}", server_ip, TCP_PORT);
+
+        let mut buf = [0u8; 1500];
+        let stop_offer_seen = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (len, _from) = sd_socket.recv_from(&mut buf).await?;
+                let Some((_header, sd)) = parse_sd_packet(&buf[..len]) else {
+                    continue;
+                };
+                if sd.entries.iter().any(|entry| {
+                    entry.entry_type == SdEntryType::OfferService
+                        && entry.service_id == TEST_SERVICE_ID
+                        && entry.ttl == 0
+                }) {
+                    return Ok::<_, std::io::Error>(());
+                }
+            }
+        })
+        .await;
+        assert!(
+            matches!(stop_offer_seen, Ok(Ok(()))),
+            "server must send StopOfferService after dropping the offering"
+        );
+        tracing::info!("[wire_client] StopOfferService received");
+
+        assert!(
+            !peer_closes(&mut stream, Duration::from_secs(3)).await,
+            "server must leave closing the TCP connection to the client (feat_req_someip_680)"
+        );
+        assert!(
+            peer_closes(&mut stream, Duration::from_secs(5)).await,
+            "server must close a connection the client keeps open past the grace period"
+        );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+/// A client that missed the `StopOfferService` keeps using its connection.
+/// When the server re-offers the service on the same port, the old connection
+/// belongs to no offering any more: a request on it must not reach the
+/// re-offered service (its response could never be routed back), and the
+/// server closes the connection so the client reconnects
+/// ([feat_req_someip_647]). A fresh connection is served normally.
+#[test_log::test]
+fn request_on_connection_from_before_reoffer_closes_it() {
+    use crate::wire_format::helpers::{ParsedHeader, SOMEIP_HEADER_SIZE, SomeIpPacketBuilder};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const TCP_PORT: u16 = 30509;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server_calls = Arc::clone(&calls);
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+
+    sim.host("server", move || {
+        let calls = Arc::clone(&server_calls);
+        async move {
+            let runtime = crate::helpers::turmoil_builder("server")
+                .preferred_transport(Transport::Tcp)
+                .start_turmoil()
+                .await
+                .unwrap();
+
+            let offering = runtime
+                .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+                .tcp_port(TCP_PORT)
+                .start()
+                .await
+                .unwrap();
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tracing::info!("[server] Dropping the offering");
+            drop(offering);
+
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tracing::info!("[server] Re-offering on the same port");
+            let mut offering = runtime
+                .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+                .tcp_port(TCP_PORT)
+                .start()
+                .await
+                .unwrap();
+
+            while let Some(event) = offering.next().await {
+                if let ServiceEvent::Call { responder, .. } = event {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    responder.reply(b"pong").unwrap();
+                }
+            }
+            Ok(())
+        }
+    });
+
+    sim.client("wire_client", async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let server_ip: std::net::Ipv4Addr = turmoil::lookup("server").to_string().parse().unwrap();
+        let mut old_stream = turmoil::net::TcpStream::connect((server_ip, TCP_PORT)).await?;
+
+        // Ignore SD entirely, like a client that lost the StopOfferService.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let request = SomeIpPacketBuilder::request(TEST_SERVICE_ID, 0x0001)
+            .session_id(0x0001)
+            .payload(b"ping")
+            .build();
+        old_stream.write_all(&request).await?;
+        assert!(
+            peer_closes(&mut old_stream, Duration::from_secs(2)).await,
+            "server must close a connection from before the re-offer instead of black-holing it"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a request on a connection from before the re-offer must not reach the service"
+        );
+
+        let mut stream = turmoil::net::TcpStream::connect((server_ip, TCP_PORT)).await?;
+        stream.write_all(&request).await?;
+        let mut response = [0u8; SOMEIP_HEADER_SIZE + 4];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut response))
+            .await
+            .expect("response on a fresh connection")?;
+        let header = ParsedHeader::parse(&response).expect("response header");
+        assert!(header.is_response());
+        assert_eq!(&response[SOMEIP_HEADER_SIZE..], b"pong");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
 /// Test 2: TCP cleanup after server crash allows reconnection
 ///
 /// Lib-client, lib-server. Client subscribes and receives events.

@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::net::{TcpListener, TcpStream};
 use crate::wire::{
@@ -896,6 +896,15 @@ impl ServerConnection {
     }
 }
 
+/// How long a [`TcpServer`] keeps accepted connections open after every service using
+/// it stopped offering.
+///
+/// `feat_req_someip_680`: the server leaves closing the connection to the client and
+/// gives it time to process the `StopOfferService`. Connections still open afterwards
+/// (the client missed the `StopOfferService`, crashed, or never closes) are closed by
+/// the server so they are not held until the runtime shuts down.
+const STOP_OFFER_CLOSE_GRACE: Duration = Duration::from_secs(5);
+
 /// Manages a TCP server for an offered service.
 ///
 /// This handles:
@@ -953,6 +962,10 @@ impl<T: TcpStream> TcpServer<T> {
             Arc::new(DashMap::new());
         let client_tasks_for_close = Arc::clone(&client_tasks);
 
+        // Flipped to `true` once every service using this listener stopped offering.
+        // Connection handlers then stop forwarding requests (see `handle_tcp_connection`).
+        let (offer_stopped_tx, offer_stopped_rx) = watch::channel(false);
+
         // Spawn the main server task
         tokio::spawn(async move {
             // Monotone counter local to this task — no atomics needed.
@@ -1004,6 +1017,7 @@ impl<T: TcpStream> TcpServer<T> {
                                 // Spawn task to handle this client connection
                                 let msg_tx = msg_tx.clone();
                                 let cleanup_tx_conn = cleanup_tx.clone();
+                                let offer_stopped = offer_stopped_rx.clone();
                                 let tasks = Arc::clone(&client_tasks);
                                 let handle = tokio::spawn(async move {
                                     handle_tcp_connection(
@@ -1015,6 +1029,7 @@ impl<T: TcpStream> TcpServer<T> {
                                         cleanup_tx_conn,
                                         connection_id,
                                         magic_cookies,
+                                        offer_stopped,
                                     ).await;
                                     // Clean up task handle when done
                                     tasks.remove(&peer_addr);
@@ -1094,9 +1109,9 @@ impl<T: TcpStream> TcpServer<T> {
                                 tracing::warn!("No TCP connection for peer {}", send_msg.to);
                             }
                         } else {
-                            // Sender was dropped (service stopped offering) - exit
+                            // Every service using this listener stopped offering - stop accepting
                             tracing::debug!(
-                                "TCP server on port {} shutting down - sender dropped",
+                                "TCP server on port {} stopped offering - sender dropped",
                                 local_port
                             );
                             break;
@@ -1107,24 +1122,36 @@ impl<T: TcpStream> TcpServer<T> {
                     // If the peer reconnected and got a new connection_id, the stored id
                     // will differ and we leave the new connection's sender in place.
                     Some((addr, conn_id)) = cleanup_rx.recv() => {
-                        let should_remove = client_senders
-                            .get(&addr)
-                            .is_some_and(|connection| connection.connection_id == conn_id);
-                        if should_remove {
-                            tracing::debug!(
-                                "TCP server on port {}: cleaning up sender for {} (connection_id={})",
-                                local_port, addr, conn_id
-                            );
-                            client_senders.remove(&addr);
-                        } else {
-                            tracing::debug!(
-                                "TCP server on port {}: ignoring stale cleanup for {} (connection_id={}): newer connection exists",
-                                local_port, addr, conn_id
-                            );
-                        }
+                        remove_closed_connection(&mut client_senders, addr, conn_id, local_port);
                     }
                 }
             }
+
+            // feat_req_someip_680: the server shall not stop the TCP connections when stopping
+            // all services they were used for; the clients close them (feat_req_someip_678/679).
+            // Release the port, but keep the accepted connections until their clients close
+            // them, the grace period ends, or the runtime shuts down.
+            drop(listener);
+            offer_stopped_tx.send_replace(true);
+            let grace = tokio::time::sleep(STOP_OFFER_CLOSE_GRACE);
+            tokio::pin!(grace);
+            while !client_senders.is_empty() {
+                tokio::select! {
+                    Some((addr, conn_id)) = cleanup_rx.recv() => {
+                        remove_closed_connection(&mut client_senders, addr, conn_id, local_port);
+                    }
+                    () = &mut grace => {
+                        tracing::debug!(
+                            "TCP server on port {}: grace period over, closing {} connection(s) left open",
+                            local_port, client_senders.len()
+                        );
+                        break;
+                    }
+                    () = msg_tx.closed() => break,
+                }
+            }
+            // Dropping the remaining senders makes their connection handlers close the streams.
+            tracing::debug!("TCP server on port {} shut down", local_port);
         });
 
         Ok(Self {
@@ -1133,6 +1160,37 @@ impl<T: TcpStream> TcpServer<T> {
             close_peer_tx,
             _phantom: std::marker::PhantomData,
         })
+    }
+}
+
+/// Remove the sender of a closed connection handler, verifying ownership first.
+///
+/// If the peer reconnected and got a new `connection_id`, the stored id differs and
+/// the new connection's sender stays in place.
+fn remove_closed_connection(
+    client_senders: &mut HashMap<SocketAddrV4, ServerConnection>,
+    addr: SocketAddrV4,
+    conn_id: u64,
+    local_port: u16,
+) {
+    let should_remove = client_senders
+        .get(&addr)
+        .is_some_and(|connection| connection.connection_id == conn_id);
+    if should_remove {
+        tracing::debug!(
+            "TCP server on port {}: cleaning up sender for {} (connection_id={})",
+            local_port,
+            addr,
+            conn_id
+        );
+        client_senders.remove(&addr);
+    } else {
+        tracing::debug!(
+            "TCP server on port {}: ignoring stale cleanup for {} (connection_id={}): newer connection exists",
+            local_port,
+            addr,
+            conn_id
+        );
     }
 }
 
@@ -1149,6 +1207,11 @@ impl<T: TcpStream> TcpServer<T> {
 /// - Each write is prepended with a Magic Cookie (`feat_req_someip_591`)
 /// - Magic Cookies in received data are skipped (`feat_req_someip_586`)
 ///
+/// When `offer_stopped` turns `true`, no service is offered on this connection any
+/// more. A request then closes the connection instead of being forwarded: the server
+/// could not route a response back over it, and closing lets the client reconnect
+/// (`feat_req_someip_647`), e.g. to a re-offer on the same port.
+///
 /// On exit, sends `(peer_addr, connection_id)` to `cleanup_tx`. The server
 /// event loop verifies the stored connection_id matches before removing the
 /// sender entry, preventing Bug [3]: a stale cleanup wiping a newer connection.
@@ -1161,6 +1224,7 @@ async fn handle_tcp_connection<T: TcpStream>(
     cleanup_tx: mpsc::Sender<(SocketAddrV4, u64)>,
     connection_id: u64,
     magic_cookies: bool,
+    offer_stopped: watch::Receiver<bool>,
 ) {
     let mut read_buffer = BytesMut::new();
     let mut read_buf = [0u8; 8192];
@@ -1170,6 +1234,14 @@ async fn handle_tcp_connection<T: TcpStream>(
         while !outgoing.replies_backlogged() {
             match next_tcp_frame(&mut read_buffer) {
                 TcpFrame::Message(message_data) => {
+                    if *offer_stopped.borrow() {
+                        tracing::debug!(
+                            "Request from {} on server port {} after its services stopped offering, closing TCP connection",
+                            peer_addr,
+                            local_port
+                        );
+                        break 'connection;
+                    }
                     // TODO: Weird to put the ids here, since the socket can be reused
                     let msg = ServerTcpMessage {
                         data: message_data.freeze(),
@@ -1208,6 +1280,7 @@ async fn handle_tcp_connection<T: TcpStream>(
                         if let Some(received) = read_buf.get(..n) {
                             read_buffer.extend_from_slice(received);
                         }
+
                     }
                     Err(e) => {
                         tracing::error!("TCP read error from {} on server port {}: {}",
@@ -1672,9 +1745,10 @@ mod tests {
         Ok(())
     }
 
-    /// A response queued just before the server shuts down (e.g. a StopOffer
-    /// right after replying) is still written before the connection closes;
-    /// otherwise the peer's call would wait forever.
+    /// A response queued just before the server stops offering (e.g. a StopOffer
+    /// right after replying) is still written; otherwise the peer's call would
+    /// wait forever. Closing the connection is left to the peer
+    /// (`feat_req_someip_680`), so the peer reads just the response.
     #[test_log::test(tokio::test)]
     async fn reply_queued_before_shutdown_is_delivered() -> io::Result<()> {
         for run in 0..50 {
@@ -1697,15 +1771,15 @@ mod tests {
             send(&server, "response", msg).await?;
             drop(server);
 
-            let mut received = Vec::new();
+            let expected = numbered_message(MessageType::Response, run, 64);
+            let mut received = vec![0u8; expected.len()];
             within(
-                "end of the connection",
-                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received),
+                "response",
+                tokio::io::AsyncReadExt::read_exact(&mut peer, &mut received),
             )
             .await??;
             assert_eq!(
-                received,
-                numbered_message(MessageType::Response, run, 64),
+                received, expected,
                 "run {run}: response lost when the server shut down"
             );
         }
@@ -1950,5 +2024,44 @@ mod tests {
             .map_err(io::Error::other)??;
         assert_eq!(received, (0..MESSAGES).collect::<Vec<_>>());
         Ok(())
+    }
+
+    type Senders = HashMap<SocketAddrV4, ServerConnection>;
+
+    fn peer() -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 2), 40_000)
+    }
+
+    fn senders_with(addr: SocketAddrV4, connection_id: u64) -> (Senders, ConnectionReceiver) {
+        let (sender, outgoing) = connection_queue(1);
+        let connection = ServerConnection {
+            sender,
+            connection_id,
+        };
+        (HashMap::from([(addr, connection)]), outgoing)
+    }
+
+    #[test_log::test]
+    fn cleanup_of_current_connection_removes_its_sender() {
+        let (mut senders, _rx) = senders_with(peer(), 7);
+
+        remove_closed_connection(&mut senders, peer(), 7, 30_509);
+
+        assert!(senders.is_empty());
+    }
+
+    #[test_log::test]
+    fn stale_cleanup_keeps_newer_connection_sender() {
+        let (mut senders, _rx) = senders_with(peer(), 8);
+
+        remove_closed_connection(&mut senders, peer(), 7, 30_509);
+
+        assert_eq!(
+            senders
+                .get(&peer())
+                .map(|connection| connection.connection_id),
+            Some(8),
+            "a closed older connection must not remove the reconnected peer's sender (Bug [3])"
+        );
     }
 }
