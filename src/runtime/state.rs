@@ -49,6 +49,7 @@ use dashmap::DashMap;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::client::DroppedEventTracker;
 use super::command::ServiceRequest;
 use super::sd::Action;
 use crate::config::{MethodConfig, RuntimeConfig, Transport};
@@ -417,6 +418,8 @@ pub struct ClientSubscription {
     /// The connection key used for TCP subscriptions (0 = shared connection, >0 = dedicated)
     /// Used for routing: events from `conn_key=0` only go to subscriptions with `conn_key=0`
     pub(crate) tcp_conn_key: u64,
+    /// Events dropped because `events_tx` was full (shared UDP endpoint / TCP path)
+    pub(crate) dropped_events: DroppedEventTracker,
     // pub(crate) sd_endpoint: SocketAddr,
 }
 
@@ -916,6 +919,7 @@ impl RuntimeState {
                 has_dedicated_socket,
                 tcp_conn_key,
                 transport,
+                dropped_events: DroppedEventTracker::default(),
             });
         }
 
@@ -1581,7 +1585,7 @@ mod tests {
             &notification_header(0x8001),
             bytes::Bytes::from_static(b"payload"),
             server,
-            &state,
+            &mut state,
             0,
             Transport::Udp,
         );
@@ -1628,7 +1632,7 @@ mod tests {
             &notification_header(0x8001),
             bytes::Bytes::from_static(b"payload"),
             server,
-            &state,
+            &mut state,
             conn_key,
             Transport::Tcp,
         );
@@ -1669,7 +1673,7 @@ mod tests {
             &notification_header(0x8001),
             bytes::Bytes::from_static(b"payload"),
             server,
-            &state,
+            &mut state,
             0,
             Transport::Udp,
         );
@@ -1735,7 +1739,7 @@ mod tests {
             message_type: crate::wire::MessageType::Notification,
             return_code: crate::ReturnCode::Ok,
         };
-        let notify = |state: &RuntimeState, from, transport| {
+        let notify = |state: &mut RuntimeState, from, transport| {
             crate::runtime::client::handle_incoming_notification(
                 &header,
                 bytes::Bytes::new(),
@@ -1746,7 +1750,7 @@ mod tests {
             );
         };
 
-        notify(&state, tcp, Transport::Tcp);
+        notify(&mut state, tcp, Transport::Tcp);
         assert!(
             tcp_rx.try_recv().is_ok(),
             "TCP subscriber must receive TCP event"
@@ -1756,7 +1760,7 @@ mod tests {
             "UDP subscriber must not receive TCP event"
         );
 
-        notify(&state, udp, Transport::Udp);
+        notify(&mut state, udp, Transport::Udp);
         assert!(
             udp_rx.try_recv().is_ok(),
             "UDP subscriber must receive UDP event"
@@ -1764,6 +1768,65 @@ mod tests {
         assert!(
             tcp_rx.try_recv().is_err(),
             "TCP subscriber must not receive UDP event"
+        );
+    }
+
+    /// A burst exceeding the event channel capacity of a shared-endpoint
+    /// subscription drops only the overflow: the drops are counted, and
+    /// delivery resumes (resetting the count) once the application drains.
+    #[test_log::test]
+    fn shared_endpoint_burst_drops_overflow_and_resumes_delivery() {
+        let mut state = test_state();
+        let server: SocketAddrV4 = "127.0.0.1:30509".parse().unwrap();
+        discover_udp_service(&state, server);
+
+        let (events_tx, mut events_rx) = mpsc::channel(2);
+        let (response_tx, _response_rx) = oneshot::channel();
+        state.record_subscription_state(
+            SUB_KEY,
+            7,
+            &vec1::vec1![0x0001],
+            &events_tx,
+            response_tx,
+            state.client_rpc_endpoint,
+            false,
+            0,
+            Transport::Udp,
+        );
+        let pending_drops = |state: &RuntimeState| {
+            state
+                .subscriptions
+                .get(&SUB_KEY)
+                .and_then(|subs| subs.first())
+                .map(|sub| sub.dropped_events.pending_drops())
+        };
+        let notify = |state: &mut RuntimeState| {
+            crate::runtime::client::handle_incoming_notification(
+                &notification_header(0x8001),
+                bytes::Bytes::from_static(b"payload"),
+                server,
+                state,
+                0,
+                Transport::Udp,
+            );
+        };
+
+        for _ in 0..5 {
+            notify(&mut state);
+        }
+        assert_eq!(
+            pending_drops(&state),
+            Some(3),
+            "overflow beyond capacity is counted"
+        );
+        assert_eq!(drain(&mut events_rx), 2, "channel holds its capacity");
+
+        notify(&mut state);
+        assert_eq!(drain(&mut events_rx), 1, "delivery resumes after the burst");
+        assert_eq!(
+            pending_drops(&state),
+            Some(0),
+            "resume resets the drop count"
         );
     }
 
@@ -1881,7 +1944,7 @@ mod tests {
             &notification_header(0x8001),
             bytes::Bytes::from_static(b"payload"),
             server,
-            &state,
+            &mut state,
             0,
             Transport::Udp,
         );

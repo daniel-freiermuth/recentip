@@ -78,7 +78,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 /// Limits warn logging to one message when a backlog starts and one when
 /// delivery resumes, instead of one per dropped event.
 #[derive(Debug, Default)]
-struct DroppedEventTracker {
+pub struct DroppedEventTracker {
     dropped: u64,
 }
 
@@ -95,6 +95,12 @@ impl DroppedEventTracker {
     fn record_delivery(&mut self) -> Option<u64> {
         let dropped = std::mem::take(&mut self.dropped);
         (dropped > 0).then_some(dropped)
+    }
+
+    /// Events dropped since the last delivery.
+    #[cfg(test)]
+    pub const fn pending_drops(&self) -> u64 {
+        self.dropped
     }
 }
 
@@ -1004,7 +1010,7 @@ pub fn handle_incoming_notification(
     header: &Header,
     payload: Bytes,
     from: SocketAddrV4,
-    state: &RuntimeState,
+    state: &mut RuntimeState,
     subscription_id: u64,
     transport: Transport,
 ) {
@@ -1052,7 +1058,7 @@ pub fn handle_incoming_notification(
     // A multi-eventgroup subscription is stored as one `ClientSubscription` per
     // eventgroup, all sharing `subscription_id` and `events_tx`. The event header
     // carries no eventgroup, so deliver at most once per `subscription_id`.
-    if let Some(subs) = state.subscriptions.get(&key) {
+    if let Some(subs) = state.subscriptions.get_mut(&key) {
         let mut delivered: Vec<u64> = Vec::new();
         for sub in subs {
             // UDP subscriptions have dedicated sockets and skip this path entirely
@@ -1078,24 +1084,55 @@ pub fn handle_incoming_notification(
             }
             delivered.push(sub.subscription_id);
 
-            deliver_event(&sub.events_tx, &event, from);
+            forward_event(
+                &sub.events_tx,
+                &mut sub.dropped_events,
+                event.clone(),
+                format_args!(
+                    "subscription {} (service {:04x}, {:?}, from {})",
+                    sub.subscription_id, key.service_id, sub.transport, from
+                ),
+            );
         }
     }
 }
 
-/// Hand an event to an application channel; a full channel drops only this event.
-fn deliver_event(events_tx: &mpsc::Sender<Event>, event: &Event, from: SocketAddrV4) {
-    match events_tx.try_send(event.clone()) {
-        Ok(()) => {}
-        Err(TrySendError::Full(dropped)) => tracing::warn!(
-            "Event channel full, dropping event {:04x} from {}",
-            dropped.event_id.value(),
-            from
-        ),
+/// Forwards `event` to an event channel fed by the runtime event loop
+/// (shared UDP endpoint, TCP connections).
+///
+/// A full channel drops only this event; the backlog start and the resume
+/// (with the dropped count) are logged once each via `drops`. A closed
+/// channel means the receiver was dropped; its entry is cleaned up by the
+/// unsubscribe path, so it is only logged at debug level.
+fn forward_event(
+    events_tx: &mpsc::Sender<Event>,
+    drops: &mut DroppedEventTracker,
+    event: Event,
+    receiver: std::fmt::Arguments<'_>,
+) {
+    match events_tx.try_send(event) {
+        Ok(()) => {
+            if let Some(dropped) = drops.record_delivery() {
+                tracing::warn!(
+                    "{} resumed event delivery after dropping {} events (channel full)",
+                    receiver,
+                    dropped
+                );
+            }
+        }
+        Err(TrySendError::Full(dropped)) => {
+            if drops.record_drop() {
+                tracing::warn!(
+                    "Event channel full for {}, dropping events starting with {:04x} until the application catches up",
+                    receiver,
+                    dropped.event_id.value()
+                );
+            }
+        }
         Err(TrySendError::Closed(dropped)) => tracing::debug!(
-            "Event channel closed, dropping event {:04x} from {}",
-            dropped.event_id.value(),
-            from
+            "Event channel closed for {}, dropping event {:04x}",
+            receiver,
+            dropped.event_id.value()
         ),
     }
 }
