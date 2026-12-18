@@ -133,6 +133,7 @@ Items not yet scheduled:
 - `runtime_shutdown_required` lint (`someip-lints/src/lib.rs`): `visit_local` never walks the `let` initializer, so a `.shutdown()` inside one (e.g. `let _ = runtime.shutdown();`) is not seen and the binding is reported; the help text points to a `strict-shutdown` feature that does not exist in `recentip`; README example still shows `Runtime::new(config)` (not public; use `recentip::configure()...start()`)
 - `ProtocolError::return_code` / `ProtocolError::with_return_code` (`src/error.rs`) have no producer left: server replies now travel as `ServerReply` (`src/runtime/command.rs`). Decide whether to drop them from the public API (breaking change)
 - UDP subscription endpoint reuse across services misroutes events: `find_reusable_subscription_endpoint` (`src/runtime/state.rs`) hands out another service's *dedicated* subscription port, but that socket's receive task (`spawn_udp_subscription_socket`, `src/runtime/client.rs`) forwards every datagram to its owner's `events_tx` without checking the service, and the reusing subscription (`has_dedicated_socket = false`) only receives the shared RPC socket's traffic for its service (any eventgroup). Observed (turmoil, sequential A.eg1, A.eg2, B.eg1, B.eg2): A.eg2 receives B.eg2's events, B.eg2 receives only B.eg1's events. A concurrent second subscription that lands on such a port also starves. Needs per-(port, service) routing on dedicated sockets; `udp_multiple_eventgroups_per_service_share_endpoint` pins the 2-endpoint reuse layout
+- Pending RPC calls are never failed when their TCP connection is lost (server close, `close_endpoints` on reboot/StopOffer); with no call timeout (see above) such a call waits forever. Fail the calls sent on a connection when it closes, as `client::fail_unsent_call` does for requests that could not be sent
 
 ---
 
@@ -140,7 +141,7 @@ Items not yet scheduled:
 
 | Category | Status |
 |----------|--------|
-| **Total tests** | 603 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
+| **Total tests** | 646 (incl. flaky `server_detects_client_reboot_clears_subscriptions_port_reuse`), 11 skipped (nextest) |
 | **Ignored (stubs)** | 9 TP tests, needs implementation |
 | **Ignored (design choice)** | 1 test (`subscribe_to_unknown_eventgroup_should_nack`) |
 | **Ignored (network)** | 1 test (`udp_events_real_network`) |
