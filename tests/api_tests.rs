@@ -2207,6 +2207,11 @@ fn test_is_offer_alive_ttl_cleanup() {
 /// periodic cycle purges the stale entry, must not resolve to the expired
 /// service. It must send a FindService and resolve with the fresh (unicast)
 /// offer the server sends in response.
+///
+/// A raw wire-level server is needed because the runtime refuses
+/// `cyclic_offer_delay >= offer_ttl`: it answers every FindService with a
+/// TTL=2s offer and never re-offers cyclically, so the discovered entry goes
+/// stale inside the test window.
 #[test_log::test]
 fn test_find_after_ttl_expiry_does_not_resolve_to_stale_offer() {
     let mut sim = turmoil::Builder::new()
@@ -2214,23 +2219,25 @@ fn test_find_after_ttl_expiry_does_not_resolve_to_stale_offer() {
         .build();
 
     sim.host("server", || async {
-        let runtime = crate::helpers::turmoil_builder("server")
-            .offer_ttl(2)
-            .cyclic_offer_delay(10_000) // no cyclic re-offer inside the test window
-            .start_turmoil()
-            .await
-            .unwrap();
+        let my_ip: std::net::Ipv4Addr = turmoil::lookup("server").to_string().parse().unwrap();
+        let sd_socket = turmoil::net::UdpSocket::bind("0.0.0.0:30490").await?;
+        sd_socket.join_multicast_v4("239.255.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap())?;
+        let mut wire_server = helpers::WireServer::new();
+        let mut buf = [0u8; 1500];
 
-        let _offering = runtime
-            .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
-            .version(1, 0)
-            .udp()
-            .start()
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_secs(18)).await;
-        Ok(())
+        loop {
+            let (len, from) = sd_socket.recv_from(&mut buf).await?;
+            let Some((_header, sd_msg)) = parse_sd_message(&buf[..len]) else {
+                continue;
+            };
+            let finds_us = sd_msg.entries.iter().any(|entry| {
+                entry.entry_type == SdEntryType::FindService && entry.service_id == TEST_SERVICE_ID
+            });
+            if finds_us {
+                let offer = wire_server.build_offer(TEST_SERVICE_ID, 0x0001, 1, 0, my_ip, 30491, 2);
+                sd_socket.send_to(&offer, from).await?;
+            }
+        }
     });
 
     sim.client("client", async {
