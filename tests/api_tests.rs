@@ -2217,9 +2217,7 @@ fn test_find_after_ttl_expiry_does_not_resolve_to_stale_offer() {
         .build();
 
     sim.host("server", || async {
-        let runtime = recentip::configure()
-            .sd_multicast_group(DEFAULT_SD_MULTICAST)
-            .sd_unicast(crate::helpers::unicast(turmoil::lookup("server")))
+        let runtime = crate::helpers::turmoil_builder("server")
             .offer_ttl(2)
             .cyclic_offer_delay(10_000) // no cyclic re-offer inside the test window
             .start_turmoil()
