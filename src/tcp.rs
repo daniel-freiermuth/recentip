@@ -937,6 +937,8 @@ struct ServerConnection {
     sender: ConnectionSender,
     /// Lets the cleanup arm verify ownership before removing the entry.
     connection_id: u64,
+    /// Aborts the connection handler when the server closes the connection.
+    task_handle: tokio::task::AbortHandle,
 }
 
 impl ServerConnection {
@@ -1015,11 +1017,6 @@ impl<T: TcpStream> TcpServer<T> {
         // Track active client connections by peer addr.
         let mut client_senders: HashMap<SocketAddrV4, ServerConnection> = HashMap::new();
 
-        // Track connection task handles for abort
-        let client_tasks: Arc<DashMap<SocketAddrV4, tokio::task::JoinHandle<()>>> =
-            Arc::new(DashMap::new());
-        let client_tasks_for_close = Arc::clone(&client_tasks);
-
         // Flipped to `true` once every service using this listener stopped offering.
         // Connection handlers then stop forwarding requests (see `handle_tcp_connection`).
         let (offer_stopped_tx, offer_stopped_rx) = watch::channel(false);
@@ -1066,33 +1063,25 @@ impl<T: TcpStream> TcpServer<T> {
                                 // Create the per-connection writer queue
                                 let (sender, outgoing) = connection_queue(CONNECTION_QUEUE_SLOTS);
 
-                                // Register this connection (sender + id)
+                                // Spawn task to handle this client connection
+                                let task = tokio::spawn(handle_tcp_connection(
+                                    stream,
+                                    peer_addr,
+                                    local_port,
+                                    msg_tx.clone(),
+                                    outgoing,
+                                    cleanup_tx.clone(),
+                                    connection_id,
+                                    magic_cookies,
+                                    offer_stopped_rx.clone(),
+                                ));
+
+                                // Register this connection (sender + id + task)
                                 client_senders.insert(peer_addr, ServerConnection {
                                     sender,
                                     connection_id,
+                                    task_handle: task.abort_handle(),
                                 });
-
-                                // Spawn task to handle this client connection
-                                let msg_tx = msg_tx.clone();
-                                let cleanup_tx_conn = cleanup_tx.clone();
-                                let offer_stopped = offer_stopped_rx.clone();
-                                let tasks = Arc::clone(&client_tasks);
-                                let handle = tokio::spawn(async move {
-                                    handle_tcp_connection(
-                                        stream,
-                                        peer_addr,
-                                        local_port,
-                                        msg_tx,
-                                        outgoing,
-                                        cleanup_tx_conn,
-                                        connection_id,
-                                        magic_cookies,
-                                        offer_stopped,
-                                    ).await;
-                                    // Clean up task handle when done
-                                    tasks.remove(&peer_addr);
-                                });
-                                client_tasks.insert(peer_addr, handle);
                             }
                             Err(e) => {
                                 tracing::error!(
@@ -1144,12 +1133,10 @@ impl<T: TcpStream> TcpServer<T> {
                                 local_port, addrs_to_remove.len(), peer_ip, close_ports
                             );
                             for addr in addrs_to_remove {
-                                // Remove sender (causes connection task to exit).
+                                // Remove sender and abort the task to ensure it stops immediately.
                                 // Intentional server-initiated close: no id check needed.
-                                client_senders.remove(&addr);
-                                // Abort the task to ensure it stops immediately
-                                if let Some((_, handle)) = client_tasks_for_close.remove(&addr) {
-                                    handle.abort();
+                                if let Some(connection) = client_senders.remove(&addr) {
+                                    connection.task_handle.abort();
                                 }
                             }
                         }
@@ -2111,12 +2098,13 @@ mod tests {
         let connection = ServerConnection {
             sender,
             connection_id,
+            task_handle: tokio::spawn(async {}).abort_handle(),
         };
         (HashMap::from([(addr, connection)]), outgoing)
     }
 
-    #[test_log::test]
-    fn cleanup_of_current_connection_removes_its_sender() {
+    #[test_log::test(tokio::test)]
+    async fn cleanup_of_current_connection_removes_its_sender() {
         let (mut senders, _rx) = senders_with(peer(), 7);
 
         remove_closed_connection(&mut senders, peer(), 7, 30_509);
@@ -2124,8 +2112,8 @@ mod tests {
         assert!(senders.is_empty());
     }
 
-    #[test_log::test]
-    fn stale_cleanup_keeps_newer_connection_sender() {
+    #[test_log::test(tokio::test)]
+    async fn stale_cleanup_keeps_newer_connection_sender() {
         let (mut senders, _rx) = senders_with(peer(), 8);
 
         remove_closed_connection(&mut senders, peer(), 7, 30_509);
