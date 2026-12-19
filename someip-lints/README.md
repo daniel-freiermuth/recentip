@@ -1,6 +1,6 @@
 # someip-lints
 
-Custom Clippy-style lints for the `someip-runtime` library.
+Custom Clippy-style lints for the `recentip` library.
 
 ## Available Lints
 
@@ -22,18 +22,18 @@ messages have been sent.
 Bad:
 ```rust
 async fn bad_example() {
-    let runtime = Runtime::new(config).await?;
-    let proxy = runtime.find(MY_SERVICE_ID).await?;
-    // BAD: runtime dropped without shutdown()
+    let someip = recentip::configure().start().await?;
+    let offering = someip.find(MY_SERVICE_ID).await?;
+    // BAD: someip dropped without shutdown()
 }
 ```
 
 Good:
 ```rust
 async fn good_example() {
-    let runtime = Runtime::new(config).await?;
-    let proxy = runtime.find(MY_SERVICE_ID).await?;
-    runtime.shutdown().await;  // GOOD: explicit shutdown
+    let someip = recentip::configure().start().await?;
+    let offering = someip.find(MY_SERVICE_ID).await?;
+    someip.shutdown().await;  // GOOD: explicit shutdown
 }
 ```
 
@@ -143,4 +143,4 @@ Intermediate Representation) of Rust code:
 
 ## License
 
-Same license as the parent `someip-runtime` crate.
+Same license as the parent `recentip` crate.

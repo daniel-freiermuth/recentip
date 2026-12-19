@@ -8,7 +8,7 @@ LL | |         .start()
 LL | |         .await?;
    | |________________^
    |
-   = help: call `runtime.shutdown().await` before dropping to ensure pending RPC responses are sent. Alternatively, enable the `strict-shutdown` feature to panic on drop without shutdown.
+   = help: call `.shutdown().await` on it before it is dropped to ensure pending RPC responses are sent
    = note: `#[warn(runtime_shutdown_required)]` on by default
 
 warning: 1 warning emitted
