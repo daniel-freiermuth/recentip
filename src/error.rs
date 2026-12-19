@@ -10,7 +10,6 @@
 //! |---------|-------|--------------|
 //! | [`Error::Io`] | Network I/O failure | Maybe (retry) |
 //! | [`Error::Config`] | Invalid configuration | No (fix config) |
-//! | [`Error::Protocol`] | Wire protocol violation | No (bug/incompatibility) |
 //! | [`Error::RuntimeShutdown`] | `SomeIp` was dropped | No (restart app) |
 //! | [`Error::AlreadyOffered`] | Duplicate offer attempt | Yes (use existing) |
 //! | [`Error::SubscriptionRejected`] | Server rejected subscription | Maybe (check eventgroup) |
@@ -46,8 +45,6 @@
 use std::fmt;
 use std::io;
 
-use crate::ReturnCode;
-
 /// Result type alias using the library's [`Error`] type.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -68,12 +65,6 @@ pub enum Error {
     /// Indicates a problem with the provided [`RuntimeConfig`](crate::RuntimeConfig).
     /// Fix the configuration and restart.
     Config(ConfigError),
-
-    /// Protocol-level error (malformed messages, version mismatch).
-    ///
-    /// Indicates incompatibility with the remote peer or a bug.
-    /// Check protocol versions and message formats.
-    Protocol(ProtocolError),
 
     /// The runtime has shut down.
     ///
@@ -130,7 +121,6 @@ impl fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Config(e) => write!(f, "Configuration error: {}", e.message),
-            Self::Protocol(e) => write!(f, "Protocol error: {}", e.message),
             Self::RuntimeShutdown => write!(f, "SomeIp has shut down"),
             Self::AlreadyOffered => write!(f, "Service/instance is already offered or bound"),
             Self::SubscriptionRejected => write!(f, "Subscription rejected by server"),
@@ -175,31 +165,6 @@ impl ConfigError {
     }
 }
 
-/// Protocol-level error
-#[derive(Debug)]
-pub struct ProtocolError {
-    pub message: String,
-    /// SOME/IP return code (for server error responses)
-    pub return_code: Option<ReturnCode>,
-}
-
-impl ProtocolError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            return_code: None,
-        }
-    }
-
-    /// Create a protocol error with a specific SOME/IP return code
-    pub fn with_return_code(message: impl Into<String>, return_code: ReturnCode) -> Self {
-        Self {
-            message: message.into(),
-            return_code: Some(return_code),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,7 +173,6 @@ mod tests {
         vec![
             Error::Io(io::Error::other("socket gone")),
             Error::Config(ConfigError::new("bad port")),
-            Error::Protocol(ProtocolError::new("bad header")),
             Error::RuntimeShutdown,
             Error::AlreadyOffered,
             Error::SubscriptionRejected,
@@ -243,11 +207,6 @@ mod tests {
             Error::Config(ConfigError::new("bad port"))
                 .to_string()
                 .contains("bad port")
-        );
-        assert!(
-            Error::Protocol(ProtocolError::new("bad header"))
-                .to_string()
-                .contains("bad header")
         );
     }
 }
