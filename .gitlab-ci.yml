@@ -150,6 +150,46 @@ qnx-check:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
+# The someip-lints dylint library is a rustc_private crate pinned to the
+# nightly in someip-lints/rust-toolchain, so it breaks whenever that pin,
+# dylint, or the recentip API drifts. Build it, run its UI tests, and run it on
+# the library (any `runtime_shutdown_required` finding fails the job).
+# cargo-dylint/dylint-link are pinned to the versions verified with the pin.
+custom-lints:
+  extends: .rust-base
+  stage: test
+  variables:
+    DYLINT_VERSION: "6.7.0"
+    DYLINT_HOME: ${CI_PROJECT_DIR}/.dylint
+  cache:
+    key:
+      files:
+        - Cargo.lock
+        - someip-lints/Cargo.lock
+      prefix: custom-lints
+    paths:
+      # `cargo install` needs its tracker files next to `bin/`, or a restored
+      # binary makes it fail with "binary already exists in destination".
+      - .cargo/bin
+      - .cargo/.crates.toml
+      - .cargo/.crates2.json
+      - .cargo/registry
+      - .cargo/git
+      - .dylint/
+      - target/
+      - someip-lints/target/
+  before_script:
+    # rustc must find the installed `dylint-link` (the lint crate's linker).
+    - export PATH="${CARGO_HOME}/bin:${PATH}"
+    - (cd someip-lints && rustup toolchain install)
+    - cargo install cargo-dylint@${DYLINT_VERSION} dylint-link@${DYLINT_VERSION} --locked
+  script:
+    - (cd someip-lints && cargo test --locked)
+    - DYLINT_RUSTFLAGS="-D runtime_shutdown_required" cargo dylint --all
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 # =============================================================================
 # BUILD STAGE
 # =============================================================================
