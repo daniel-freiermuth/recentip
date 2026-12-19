@@ -112,6 +112,8 @@ doc-test:
 doc-build:
   extends: .rust-base
   stage: test
+  variables:
+    RUSTDOCFLAGS: -D warnings
   before_script:
     - apt-get update && apt-get install -y python3
     - rustup component add clippy rustfmt
@@ -119,7 +121,7 @@ doc-build:
   script:
     - python3 tools/extract_requirements.py
     - python3 scripts/extract_coverage.py
-    - cargo doc --no-deps --features turmoil
+    - cargo doc --no-deps --locked --features turmoil
   artifacts:
     paths:
       - target/doc/

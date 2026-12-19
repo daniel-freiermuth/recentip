@@ -259,7 +259,7 @@ impl<A, MC> SomeIpBuilder<A, MC> {
     ///
     /// Must be non-zero (a TTL of 0 encodes `StopOfferService` on the wire)
     /// and must fit the 24-bit SD TTL field (at most
-    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE) = 0xFFFFFF, which
+    /// [`SD_TTL_INFINITE`] = 0xFFFFFF, which
     /// means "until next reboot"). Unless infinite, it must also be strictly
     /// greater than [`cyclic_offer_delay`](SomeIpBuilder::cyclic_offer_delay).
     /// [`start`](SomeIpBuilder::start) returns [`Error::Config`] otherwise.
@@ -276,7 +276,7 @@ impl<A, MC> SomeIpBuilder<A, MC> {
     /// behavior might change in the future.
     ///
     /// Must be non-zero and must fit the 24-bit SD TTL field (at most
-    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE)).
+    /// [`SD_TTL_INFINITE`]).
     /// [`start`](SomeIpBuilder::start) returns [`Error::Config`] otherwise.
     ///
     /// Default: 3600 seconds
@@ -321,7 +321,7 @@ impl<A, MC> SomeIpBuilder<A, MC> {
     ///
     /// Must be non-zero (a TTL of 0 encodes `StopSubscribeEventgroup` on the
     /// wire) and must fit the 24-bit SD TTL field (at most
-    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE)).
+    /// [`SD_TTL_INFINITE`]).
     /// [`start`](SomeIpBuilder::start) returns [`Error::Config`] otherwise.
     ///
     /// Default: 3600 seconds
@@ -333,7 +333,7 @@ impl<A, MC> SomeIpBuilder<A, MC> {
     /// Set interval between cyclic offers (in milliseconds).
     ///
     /// This must be non-zero and, unless `offer_ttl` is
-    /// [`SD_TTL_INFINITE`](crate::config::SD_TTL_INFINITE), strictly less than
+    /// [`SD_TTL_INFINITE`], strictly less than
     /// `offer_ttl` (note the units: milliseconds here, seconds there).
     /// Otherwise remote peers would see every offer expire before it is
     /// refreshed. [`start`](SomeIpBuilder::start) returns [`Error::Config`]
