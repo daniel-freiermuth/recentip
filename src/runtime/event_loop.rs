@@ -877,39 +877,39 @@ fn detect_and_handle_peer_reboot(
 fn handle_peer_reboot(peer_ip: Ipv4Addr, state: &mut RuntimeState) -> Vec<Action> {
     let mut actions = Vec::new();
 
-    // Expire services (notifying SD monitors) and collect TCP ports to close
-    let (has_kept_subscriptions, removed_service_tcp_endpoints) =
-        expire_services_from_rebooted_peer(peer_ip, state, &mut actions);
+    // Expire services (notifying SD monitors) and collect TCP endpoints to close.
+    // Client-side subscriptions of an expired service are removed with it; a
+    // service is only kept while one of its subscriptions awaits an ACK, and then
+    // its subscriptions are kept too (the server knows about them).
+    let client_endpoints = expire_services_from_rebooted_peer(peer_ip, state, &mut actions);
 
     // Expire server-side subscriptions and collect TCP ports to close
-    let expired_tcp_ports = expire_server_subscriptions_from_rebooted_peer(peer_ip, state);
+    let server_ports = expire_server_subscriptions_from_rebooted_peer(peer_ip, state);
 
-    // Expire client-side subscriptions
-    expire_client_subscriptions_to_rebooted_peer(peer_ip, state);
-
-    // Queue TCP connection reset action
-    queue_tcp_reset_for_rebooted_peer(
-        peer_ip,
-        has_kept_subscriptions,
-        expired_tcp_ports,
-        removed_service_tcp_endpoints,
-        &mut actions,
-    );
+    if !server_ports.is_empty() || !client_endpoints.is_empty() {
+        actions.push(Action::ResetPeerTcpConnections {
+            peer: peer_ip,
+            server_ports,
+            client_endpoints,
+        });
+    }
 
     actions
 }
 
 /// Expire services from a rebooted peer
 ///
-/// Queues a `ServiceExpired` SD event for every removed service.
+/// Queues a `ServiceExpired` SD event for every removed service and removes its
+/// client-side subscriptions and find request. Services with a subscription that
+/// awaits an ACK are kept together with their subscriptions.
 ///
-/// Returns (has_kept_subscriptions, removed_service_tcp_endpoints). TCP endpoints
-/// that a remaining discovered service still offers are not returned.
+/// Returns the TCP endpoints of removed services. TCP endpoints that a remaining
+/// discovered service still offers are not returned.
 fn expire_services_from_rebooted_peer(
     peer_ip: Ipv4Addr,
     state: &mut RuntimeState,
     actions: &mut Vec<Action>,
-) -> (bool, Vec<SocketAddrV4>) {
+) -> Vec<SocketAddrV4> {
     tracing::debug!("Expiring services from rebooted peer {}", peer_ip);
 
     // Find all services from this peer.
@@ -928,7 +928,6 @@ fn expire_services_from_rebooted_peer(
         }
     }
 
-    let mut has_kept_subscriptions = false;
     let mut removed_service_tcp_endpoints: Vec<SocketAddrV4> = Vec::new();
 
     for key in services_to_remove {
@@ -947,7 +946,6 @@ fn expire_services_from_rebooted_peer(
 
         if should_keep_service {
             // Keep the service AND subscription (server knows about both)
-            has_kept_subscriptions = true;
             tracing::debug!(
                 "Keeping service {:04X}:{:04X} and subscription (has pending ACK, server knows about it)",
                 key.service_id,
@@ -1017,7 +1015,7 @@ fn expire_services_from_rebooted_peer(
         !in_use
     });
 
-    (has_kept_subscriptions, removed_service_tcp_endpoints)
+    removed_service_tcp_endpoints
 }
 
 /// Expire server-side subscriptions from a rebooted client
@@ -1057,112 +1055,6 @@ fn expire_server_subscriptions_from_rebooted_peer(
     state.server_subscribers.retain(|_, subs| !subs.is_empty());
 
     expired_tcp_ports
-}
-
-/// Expire client-side subscriptions to a rebooted server
-///
-/// Subscriptions with pending ACKs are NOT expired - the server knows about them.
-fn expire_client_subscriptions_to_rebooted_peer(peer_ip: Ipv4Addr, state: &mut RuntimeState) {
-    tracing::debug!(
-        "Expiring client-side subscriptions for rebooted peer {}",
-        peer_ip
-    );
-
-    let subscriptions_to_remove: Vec<_> = state
-        .subscriptions
-        .iter()
-        .filter_map(|(key, subs)| {
-            // Check if this subscription is to the rebooted peer
-            if let Some(svc) = state.discovered.get(key) {
-                // Same rule as expire_services_from_rebooted_peer: SD source IP only.
-                let is_from_peer = *svc.sd_endpoint.ip() == peer_ip;
-                if is_from_peer {
-                    // Check if ANY eventgroup in this subscription is pending ACK
-                    // If so, don't expire - the server knows about this subscription
-                    let has_pending = subs.iter().any(|sub| {
-                        let pending_key = PendingSubscriptionKey {
-                            service_id: key.service_id,
-                            instance_id: key.instance_id,
-                            major_version: key.major_version,
-                            eventgroup_id: sub.eventgroup_id,
-                        };
-                        state.pending_subscriptions.contains_key(&pending_key)
-                    });
-
-                    if has_pending {
-                        tracing::debug!(
-                            "Not expiring subscription {:04X}:{:04X} - has pending ACK (server knows about it)",
-                            key.service_id,
-                            key.instance_id
-                        );
-                    } else {
-                        return Some(*key);
-                    }
-                }
-            }
-            None
-        })
-        .collect();
-
-    for key in subscriptions_to_remove {
-        if let Some(subs) = state.subscriptions.remove(&key) {
-            let count = subs.len();
-            tracing::debug!(
-                "Expired {} subscription(s) to {:04X}:{:04X} (peer {} rebooted)",
-                count,
-                key.service_id,
-                key.instance_id,
-                peer_ip
-            );
-        }
-    }
-}
-
-/// Queue TCP connection reset action for a rebooted peer
-fn queue_tcp_reset_for_rebooted_peer(
-    peer_ip: Ipv4Addr,
-    has_kept_subscriptions: bool,
-    expired_tcp_ports: Vec<u16>,
-    removed_service_tcp_endpoints: Vec<SocketAddrV4>,
-    actions: &mut Vec<Action>,
-) {
-    if has_kept_subscriptions {
-        tracing::debug!(
-            "Keeping TCP pool open for peer {} - have subscriptions with pending ACKs, but closing: server_ports={:?}, client_endpoints={:?}",
-            peer_ip,
-            expired_tcp_ports,
-            removed_service_tcp_endpoints
-        );
-        // Close specific connections:
-        // - Server-side: expired_tcp_ports (connections FROM peer on these local ports)
-        // - Client-side: removed_service_tcp_endpoints (connections TO these service endpoints)
-        // Do NOT close entire client pool - new connections exist for kept subscriptions
-        if !expired_tcp_ports.is_empty() || !removed_service_tcp_endpoints.is_empty() {
-            tracing::debug!(
-                "Closing expired TCP connections from peer {}: server_ports={:?}, client_endpoints={:?}",
-                peer_ip,
-                expired_tcp_ports,
-                removed_service_tcp_endpoints
-            );
-            actions.push(Action::ResetPeerTcpConnections {
-                peer: peer_ip,
-                server_ports: expired_tcp_ports,
-                client_endpoints: removed_service_tcp_endpoints,
-            });
-        }
-        tracing::debug!("Keeping TCP pool open - have subscriptions with pending ACKs");
-    } else {
-        tracing::debug!(
-            "Closing ALL TCP connections from peer {} (no subscriptions with pending ACKs, safe to reset entire pool)",
-            peer_ip
-        );
-        // No subscriptions kept — close connections to the removed services
-        actions.push(Action::ResetPeerTcpConnections {
-            peer: peer_ip,
-            server_ports: expired_tcp_ports,
-            client_endpoints: removed_service_tcp_endpoints,
-        });
-    }
 }
 
 /// Process SD entries in a message
