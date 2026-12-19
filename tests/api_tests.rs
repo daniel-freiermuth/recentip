@@ -324,6 +324,93 @@ fn test_offering_handle_drop() {
     sim.run().unwrap();
 }
 
+/// Counts WARN events emitted by `Responder`'s drop guard.
+struct ResponderWarnings(Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ResponderWarnings {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let meta = event.metadata();
+        if *meta.level() == tracing::Level::WARN && meta.target().ends_with("server::responder") {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Calls still queued when the offering is dropped never reached the
+/// application: dropping them must not warn that the application forgot to
+/// reply. The client still gets an answer instead of timing out.
+#[test]
+fn test_offering_drop_with_queued_call_does_not_blame_application() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ResponderWarnings(Arc::clone(&warnings))),
+    );
+
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(30))
+        .build();
+    let call_sent = Arc::new(AtomicBool::new(false));
+    let server_call_sent = Arc::clone(&call_sent);
+
+    sim.host("server", move || {
+        let call_sent = Arc::clone(&server_call_sent);
+        async move {
+            let runtime = crate::helpers::start_turmoil_runtime("server").await;
+            let offering = runtime
+                .offer(TEST_SERVICE_ID, InstanceId::Id(0x0001))
+                .version(TEST_SERVICE_VERSION.0, TEST_SERVICE_VERSION.1)
+                .udp()
+                .start()
+                .await
+                .unwrap();
+
+            // Never call `next()`: the call stays queued in the offering.
+            while !call_sent.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(offering);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        }
+    });
+
+    sim.client("client", async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = crate::helpers::start_turmoil_runtime("client").await;
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime
+                .find(TEST_SERVICE_ID)
+                .instance(InstanceId::Id(0x0001)),
+        )
+        .await
+        .expect("Timeout waiting for service")
+        .expect("Service available");
+
+        let call = proxy.call(MethodId::new(0x0042).unwrap(), b"queued");
+        call_sent.store(true, Ordering::SeqCst);
+        let response = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("queued call must be answered, not left to time out");
+        assert!(
+            !matches!(&response, Ok(r) if r.is_ok()),
+            "queued call unexpectedly succeeded: {response:?}"
+        );
+        Ok(())
+    });
+
+    sim.run().unwrap();
+    assert_eq!(
+        warnings.load(Ordering::Relaxed),
+        0,
+        "Responder warned about a call the application never received"
+    );
+}
+
 #[test_log::test]
 fn test_method_call_rpc() {
     // Test full RPC round-trip: client calls method, server responds

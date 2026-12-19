@@ -50,7 +50,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::client::DroppedEventTracker;
-use super::command::ServiceRequest;
 use super::sd::Action;
 use crate::config::{MethodConfig, RuntimeConfig, Transport};
 use crate::error::Result;
@@ -352,7 +351,7 @@ pub struct TcpRpc {
 /// Tracked offered service (our offerings)
 pub struct OfferedService {
     pub(crate) minor_version: u32,
-    pub(crate) requests_tx: mpsc::Sender<ServiceRequest>,
+    pub(crate) requests_tx: mpsc::Sender<crate::handles::ServiceEvent>,
     pub(crate) last_offer: Instant,
     /// UDP socket (if offering via UDP)
     pub(crate) udp: Option<UdpRpc>,
