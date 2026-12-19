@@ -28,6 +28,8 @@ Add to your `Cargo.toml`:
 recentip = "0.4.1"
 ```
 
+The minimum supported Rust version (MSRV) is **1.88**, declared as `rust-version` in `Cargo.toml` and checked in CI. Raising it is a deliberate change and is noted in the release notes.
+
 ## Documentation
 
 **[API Documentation](https://docs.rs/recentip)** — Configuration, API overview, and compile-checked examples

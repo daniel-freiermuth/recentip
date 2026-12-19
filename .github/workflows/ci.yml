@@ -1,7 +1,7 @@
 # GitHub Actions CI — mirrors the pipeline in .gitlab-ci.yml
 #
 # Triggers: push to main, pull requests
-# Jobs: fmt, clippy, no-default-features, test (nextest + llvm-cov), doc-test, requirement-coverage, qnx-check, build-release
+# Jobs: fmt, clippy, no-default-features, msrv, test (nextest + llvm-cov), doc-test, requirement-coverage, qnx-check, build-release
 
 name: CI
 
@@ -52,6 +52,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --no-default-features
       - run: cargo build --no-default-features
+
+  # The library must build on the `rust-version` declared in Cargo.toml.
+  # Only `check` the library: dev-dependencies may need a newer rustc.
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-features
+      - run: cargo check --locked --no-default-features
 
   test:
     name: Test

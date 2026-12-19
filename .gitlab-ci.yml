@@ -69,6 +69,19 @@ no-default-features:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
+# The library must build on the `rust-version` declared in Cargo.toml.
+# Only `check` the library: dev-dependencies may need a newer rustc.
+msrv:
+  image: rust:1.88
+  <<: *rust-cache
+  stage: test
+  script:
+    - cargo check --locked --all-features
+    - cargo check --locked --no-default-features
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 test:
   extends: .rust-base
   stage: test

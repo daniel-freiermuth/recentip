@@ -2,6 +2,9 @@
 name = "recentip"
 edition = "2024"
 version = "0.4.1"
+# Minimum supported Rust version. Let-chains require 1.88. The `msrv` CI job
+# checks the library on exactly this toolchain; bump it deliberately.
+rust-version = "1.88"
 description = "An opinionated async SOME/IP implementation for Rust — boring by design, backed by Tokio."
 license = "GPL-3.0-only"
 repository = "https://github.com/daniel-freiermuth/recentip"
