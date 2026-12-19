@@ -98,7 +98,7 @@ pub enum Command {
         minor_version: u32,
         /// Transport endpoints to offer on (TCP port, UDP port)
         offer_config: crate::config::OfferConfig,
-        response: oneshot::Sender<Result<mpsc::Receiver<ServiceRequest>>>,
+        response: oneshot::Sender<Result<mpsc::Receiver<crate::handles::ServiceEvent>>>,
     },
     /// Call a method
     Call {
@@ -236,31 +236,4 @@ pub enum ServerReply {
     Ok(Bytes),
     /// Application refused the call with the given return code.
     Refused(crate::ApplicationError),
-}
-
-/// Service request (for offerings)
-pub enum ServiceRequest {
-    MethodCall {
-        method_id: u16,
-        payload: Bytes,
-        client: SocketAddrV4,
-        transport: crate::config::Transport,
-        response: oneshot::Sender<ServerReply>,
-    },
-    FireForget {
-        method_id: u16,
-        payload: Bytes,
-        client: SocketAddrV4,
-        transport: crate::config::Transport,
-    },
-    Subscribe {
-        eventgroup_id: u16,
-        client: SocketAddrV4,
-        transport: crate::config::Transport,
-    },
-    Unsubscribe {
-        eventgroup_id: u16,
-        client: SocketAddrV4,
-        transport: crate::config::Transport,
-    },
 }

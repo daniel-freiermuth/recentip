@@ -6,10 +6,10 @@ use tokio::sync::mpsc;
 
 use crate::handles::runtime::RuntimeInner;
 use crate::handles::server::event::EventBuilder;
-use crate::runtime::{ServiceRequest, TeardownCommand};
-use crate::{ClientInfo, EventId, EventgroupId, InstanceId, MethodId, ServiceId};
+use crate::runtime::TeardownCommand;
+use crate::{EventId, InstanceId, ServiceId};
 
-use super::{Responder, ServiceEvent};
+use super::ServiceEvent;
 
 /// Handle for an offered service.
 ///
@@ -20,7 +20,7 @@ pub struct ServiceOffering {
     service_id: ServiceId,
     instance_id: InstanceId,
     major_version: u8,
-    requests: mpsc::Receiver<ServiceRequest>,
+    requests: mpsc::Receiver<ServiceEvent>,
 }
 
 impl ServiceOffering {
@@ -29,7 +29,7 @@ impl ServiceOffering {
         service_id: ServiceId,
         instance_id: InstanceId,
         major_version: u8,
-        requests: mpsc::Receiver<ServiceRequest>,
+        requests: mpsc::Receiver<ServiceEvent>,
     ) -> Self {
         Self {
             inner,
@@ -44,102 +44,7 @@ impl ServiceOffering {
     ///
     /// Returns `None` if the runtime has shut down.
     pub async fn next(&mut self) -> Option<ServiceEvent> {
-        loop {
-            match self.requests.recv().await? {
-                ServiceRequest::MethodCall {
-                    method_id,
-                    payload,
-                    client,
-                    transport,
-                    response,
-                } => {
-                    let Some(method) = MethodId::new(method_id) else {
-                        // Defense-in-depth: should be caught earlier in server.rs
-                        // If we get here, runtime already sent an error response
-                        tracing::debug!(
-                            "Dropping method call with invalid method_id 0x{:04x} (high bit set = event, not method)",
-                            method_id
-                        );
-                        // Response channel will be dropped, runtime handles cleanup
-                        continue;
-                    };
-                    return Some(ServiceEvent::Call {
-                        method,
-                        payload,
-                        client: ClientInfo {
-                            address: client,
-                            transport,
-                        },
-                        responder: Responder {
-                            response: Some(response),
-                        },
-                    });
-                }
-                ServiceRequest::FireForget {
-                    method_id,
-                    payload,
-                    client,
-                    transport,
-                } => {
-                    let Some(method) = MethodId::new(method_id) else {
-                        // Defense-in-depth: should be caught earlier in server.rs
-                        tracing::debug!(
-                            "Dropping fire-forget with invalid method_id 0x{:04x} (high bit set = event, not method)",
-                            method_id
-                        );
-                        continue;
-                    };
-                    return Some(ServiceEvent::FireForget {
-                        method,
-                        payload,
-                        client: ClientInfo {
-                            address: client,
-                            transport,
-                        },
-                    });
-                }
-                ServiceRequest::Subscribe {
-                    eventgroup_id,
-                    client,
-                    transport,
-                } => {
-                    let Some(eventgroup) = EventgroupId::new(eventgroup_id) else {
-                        tracing::error!(
-                            "BUG: runtime sent invalid eventgroup_id 0x{:04x} (reserved value)",
-                            eventgroup_id
-                        );
-                        continue;
-                    };
-                    return Some(ServiceEvent::Subscribe {
-                        eventgroup,
-                        client: ClientInfo {
-                            address: client,
-                            transport,
-                        },
-                    });
-                }
-                ServiceRequest::Unsubscribe {
-                    eventgroup_id,
-                    client,
-                    transport,
-                } => {
-                    let Some(eventgroup) = EventgroupId::new(eventgroup_id) else {
-                        tracing::error!(
-                            "BUG: runtime sent invalid eventgroup_id 0x{:04x} (reserved value)",
-                            eventgroup_id
-                        );
-                        continue;
-                    };
-                    return Some(ServiceEvent::Unsubscribe {
-                        eventgroup,
-                        client: ClientInfo {
-                            address: client,
-                            transport,
-                        },
-                    });
-                }
-            }
-        }
+        self.requests.recv().await
     }
 
     /// Create an event that can send notifications to subscribers.
@@ -185,6 +90,15 @@ impl ServiceOffering {
 
 impl Drop for ServiceOffering {
     fn drop(&mut self) {
+        // Calls still queued never reached the application: disarm their
+        // responders so dropping them does not warn about a missing reply.
+        // The runtime answers them with E_NOT_OK.
+        self.requests.close();
+        while let Ok(event) = self.requests.try_recv() {
+            if let ServiceEvent::Call { mut responder, .. } = event {
+                responder.response = None;
+            }
+        }
         self.inner.send_teardown(TeardownCommand::StopOffer {
             service_id: self.service_id,
             instance_id: self.instance_id,

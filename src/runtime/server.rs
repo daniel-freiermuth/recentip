@@ -33,7 +33,7 @@
 //! SomeIp forwards to handle_incoming_request()
 //!        │
 //!        ▼
-//! Creates ServiceRequest, sends to ServiceOffering's channel
+//! Creates ServiceEvent, sends to ServiceOffering's channel
 //!        │
 //!        ▼
 //! User processes, calls responder.reply()
@@ -59,7 +59,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::command::{ServerReply, ServiceRequest};
+use super::command::ServerReply;
 use super::sd::{Action, build_stop_offer_message};
 use super::state::{
     OfferedService, PendingServerResponse, RpcMessage, RpcSendMessage, RpcTransportSender,
@@ -67,10 +67,11 @@ use super::state::{
 };
 use crate::config::RuntimeConfig;
 use crate::error::{Error, Result};
+use crate::handles::{Responder, ServiceEvent};
 use crate::net::{TcpListener, TcpStream, UdpSocket};
 use crate::tcp::{ServerTcpMessage, TcpServer, ensure_fits_tcp_message};
 use crate::wire::{ClientId, Header, MessageIds, MessageType, SessionId};
-use crate::{EventId, InstanceId, ReturnCode, ServiceId};
+use crate::{ClientInfo, EventId, InstanceId, MethodId, ReturnCode, ServiceId};
 
 // ============================================================================
 // ASYNC COMMAND HANDLERS (NEED SOCKET CREATION)
@@ -83,7 +84,7 @@ pub async fn handle_offer_command<U: UdpSocket, T: TcpStream, L: TcpListener<Str
     major_version: u8,
     minor_version: u32,
     offer_config: crate::config::OfferConfig,
-    response: oneshot::Sender<Result<mpsc::Receiver<ServiceRequest>>>,
+    response: oneshot::Sender<Result<mpsc::Receiver<ServiceEvent>>>,
     config: &RuntimeConfig,
     state: &mut RuntimeState,
     rpc_tx: &mpsc::Sender<RpcMessage>,
@@ -583,7 +584,7 @@ pub fn handle_incoming_request(
 
     // Validate method_id early: high bit set means event ID, not method ID
     // Per SOME/IP spec: method IDs are 0x0000-0x7FFF, event IDs are 0x8000-0xFFFE
-    if header.method_id >= 0x8000 {
+    let Some(method) = MethodId::new(header.method_id) else {
         tracing::warn!(
             "Received request with invalid method_id 0x{:04x} (high bit set = event ID, not method ID) from {}",
             header.method_id,
@@ -605,7 +606,7 @@ pub fn handle_incoming_request(
             target: from,
             transport,
         });
-    }
+    };
 
     // Validate interface version (which equals major version per feat_req_someip_92)
     // Per feat_req_someip_371: return E_WRONG_INTERFACE_VERSION (0x08) on mismatch
@@ -643,12 +644,16 @@ pub fn handle_incoming_request(
     let uses_exception = offering.method_config.uses_exception(header.method_id);
 
     // Send request to the offering handle
-    match offering.requests_tx.try_send(ServiceRequest::MethodCall {
-        method_id: header.method_id,
+    match offering.requests_tx.try_send(ServiceEvent::Call {
+        method,
         payload,
-        client: from,
-        transport,
-        response: response_tx,
+        client: ClientInfo {
+            address: from,
+            transport,
+        },
+        responder: Responder {
+            response: Some(response_tx),
+        },
     }) {
         Ok(()) => {
             // Track this pending response - will be polled in the main loop
@@ -678,6 +683,11 @@ pub fn handle_incoming_request(
                     header.method_id,
                     from
                 ),
+            }
+            // The call never reached the application: disarm its responder so
+            // dropping it does not warn about a missing reply.
+            if let ServiceEvent::Call { mut responder, .. } = e.into_inner() {
+                responder.response = None;
             }
 
             // Answer instead of letting the client time out.
@@ -732,13 +742,25 @@ pub fn handle_incoming_fire_forget(
         return;
     }
 
+    // High bit set means event ID, not method ID; silently drop like any other
+    // malformed fire-and-forget.
+    let Some(method) = MethodId::new(header.method_id) else {
+        tracing::debug!(
+            "Dropping fire-forget with invalid method_id 0x{:04x} (high bit set = event, not method)",
+            header.method_id
+        );
+        return;
+    };
+
     // Send fire-and-forget request to the offering handle (no response channel).
     // Per feat_req_someip_654 there is no error response; log the drop instead.
-    match offered.requests_tx.try_send(ServiceRequest::FireForget {
-        method_id: header.method_id,
+    match offered.requests_tx.try_send(ServiceEvent::FireForget {
+        method,
         payload,
-        client: from,
-        transport,
+        client: ClientInfo {
+            address: from,
+            transport,
+        },
     }) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => tracing::warn!(

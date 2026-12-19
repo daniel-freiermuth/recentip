@@ -65,9 +65,10 @@ use super::state::{
     AwaitingAckKey, DiscoveredService, OfferedService, PendingServerResponse,
     PendingSubscriptionKey, RuntimeState, ServerSubscription, ServiceKey, SubscriberKey,
 };
-use crate::OfferedEndpoints;
 use crate::config::{SD_TTL_INFINITE, Transport};
+use crate::handles::ServiceEvent;
 use crate::wire::{L4Protocol, SdEntry, SdMessage, SdOption};
+use crate::{ClientInfo, EventgroupId, OfferedEndpoints};
 
 // ============================================================================
 // ACTION TYPE
@@ -565,16 +566,27 @@ pub fn handle_subscribe_request(
         // Subscriptions are auto-accepted and the protocol-level subscriber list is
         // authoritative: publish-only servers never drain `ServiceOffering::next()`,
         // so a lost notification is logged but never turns into a NACK.
+        // Reserved eventgroup IDs (0x0000, 0xFFFF) are tracked like any other but
+        // never reported: the application only sees valid `EventgroupId`s.
         if is_new_subscription {
-            match offered
-                .requests_tx
-                .try_send(super::command::ServiceRequest::Subscribe {
-                    eventgroup_id: entry.eventgroup_id,
-                    client: client_endpoint,
-                    transport,
-                }) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => tracing::warn!(
+            let notification =
+                EventgroupId::new(entry.eventgroup_id).map(|eventgroup| ServiceEvent::Subscribe {
+                    eventgroup,
+                    client: ClientInfo {
+                        address: client_endpoint,
+                        transport,
+                    },
+                });
+            match notification.map(|event| offered.requests_tx.try_send(event)) {
+                None => tracing::debug!(
+                    "Not reporting subscribe for {:04x}:{:04x} from {}: reserved eventgroup {:04x}",
+                    entry.service_id,
+                    entry.instance_id,
+                    client_endpoint,
+                    entry.eventgroup_id
+                ),
+                Some(Ok(())) => {}
+                Some(Err(TrySendError::Full(_))) => tracing::warn!(
                     "Dropping subscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
                      application request channel full (subscription still accepted)",
                     entry.service_id,
@@ -582,7 +594,7 @@ pub fn handle_subscribe_request(
                     entry.eventgroup_id,
                     client_endpoint
                 ),
-                Err(TrySendError::Closed(_)) => tracing::debug!(
+                Some(Err(TrySendError::Closed(_))) => tracing::debug!(
                     "Dropping subscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
                      application request channel closed (subscription still accepted)",
                     entry.service_id,
@@ -738,15 +750,25 @@ pub fn handle_unsubscribe_request(
 
         // StopSubscribe has no negative acknowledgement: the subscriber is removed
         // regardless, but a lost application notification must not go unnoticed.
-        match offered
-            .requests_tx
-            .try_send(super::command::ServiceRequest::Unsubscribe {
-                eventgroup_id: entry.eventgroup_id,
-                client: client_endpoint,
-                transport,
-            }) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => tracing::warn!(
+        // Reserved eventgroup IDs (0x0000, 0xFFFF) are never reported.
+        let notification =
+            EventgroupId::new(entry.eventgroup_id).map(|eventgroup| ServiceEvent::Unsubscribe {
+                eventgroup,
+                client: ClientInfo {
+                    address: client_endpoint,
+                    transport,
+                },
+            });
+        match notification.map(|event| offered.requests_tx.try_send(event)) {
+            None => tracing::debug!(
+                "Not reporting unsubscribe for {:04x}:{:04x} from {}: reserved eventgroup {:04x}",
+                entry.service_id,
+                entry.instance_id,
+                client_endpoint,
+                entry.eventgroup_id
+            ),
+            Some(Ok(())) => {}
+            Some(Err(TrySendError::Full(_))) => tracing::warn!(
                 "Dropping unsubscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
                  application request channel full",
                 entry.service_id,
@@ -754,7 +776,7 @@ pub fn handle_unsubscribe_request(
                 entry.eventgroup_id,
                 client_endpoint
             ),
-            Err(TrySendError::Closed(_)) => tracing::debug!(
+            Some(Err(TrySendError::Closed(_))) => tracing::debug!(
                 "Dropping unsubscribe notification for {:04x}:{:04x} eventgroup {:04x} from {}: \
                  application request channel closed",
                 entry.service_id,
