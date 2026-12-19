@@ -1,7 +1,7 @@
 # GitHub Actions CI — mirrors the pipeline in .gitlab-ci.yml
 #
 # Triggers: push to main, pull requests
-# Jobs: fmt, clippy, no-default-features, msrv, test (nextest + llvm-cov), doc-test, requirement-coverage, qnx-check, build-release
+# Jobs: fmt, clippy, no-default-features, msrv, test (nextest + llvm-cov), doc-test, requirement-coverage, qnx-check, custom-lints, build-release
 
 name: CI
 
@@ -151,6 +151,40 @@ jobs:
         run: cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${{ matrix.target }} --all-features --locked
       - name: Check (no default features)
         run: cargo +${QNX_TOOLCHAIN} check -Zbuild-std --target ${{ matrix.target }} --no-default-features --locked
+
+  # The someip-lints dylint library is a rustc_private crate pinned to the
+  # nightly in someip-lints/rust-toolchain, so it breaks whenever that pin,
+  # dylint, or the recentip API drifts. Build it, run its UI tests, and run it
+  # on the library (any `runtime_shutdown_required` finding fails the job).
+  # cargo-dylint/dylint-link are pinned to the versions verified with the pin.
+  custom-lints:
+    name: Custom Lints (dylint)
+    runs-on: ubuntu-latest
+    env:
+      DYLINT_VERSION: 6.7.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install lint toolchain from someip-lints/rust-toolchain
+        working-directory: someip-lints
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            someip-lints -> target
+          cache-directories: ~/.dylint_drivers
+      - name: Install cargo-dylint and dylint-link
+        run: cargo install cargo-dylint@${DYLINT_VERSION} dylint-link@${DYLINT_VERSION} --locked
+      - name: Lint UI tests
+        working-directory: someip-lints
+        run: cargo test --locked
+      - name: Run custom lints on recentip
+        run: cargo dylint --all
+        env:
+          DYLINT_RUSTFLAGS: -D runtime_shutdown_required
 
   build-release:
     name: Release Build
