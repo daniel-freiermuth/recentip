@@ -3,6 +3,7 @@
 # Triggers: push to main, pull requests
 # Jobs: fmt, clippy, no-default-features, msrv, test (nextest + llvm-cov), doc-test, docs, requirement-coverage,
 #       qnx-check, custom-lints, build-release, mutation-test-diff
+# Full mutation run (weekly + manual): mutation-full.yml
 
 name: CI
 
