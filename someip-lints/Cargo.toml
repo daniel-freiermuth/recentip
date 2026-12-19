@@ -2,7 +2,7 @@
 name = "someip-lints"
 version = "0.1.0"
 edition = "2021"
-description = "Custom Clippy-style lints for someip-runtime"
+description = "Custom Clippy-style lints for recentip"
 publish = false
 
 [lib]

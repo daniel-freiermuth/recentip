@@ -4,7 +4,7 @@
 
 //! # SOME/IP Runtime Custom Lints
 //!
-//! This crate provides custom lints for the `someip-runtime` library using
+//! This crate provides custom lints for the `recentip` library using
 //! [dylint](https://github.com/trailofbits/dylint), a tool for running Rust
 //! lints from dynamic libraries.
 //!
@@ -66,9 +66,9 @@ rustc_lint_defs::declare_lint! {
     ///
     /// ```rust,ignore
     /// async fn bad_example() {
-    ///     let runtime = Runtime::new(config).await?;
-    ///     let proxy = runtime.find::<MyService>().await?;
-    ///     // BAD: runtime dropped without shutdown()
+    ///     let someip = recentip::configure().start().await?;
+    ///     let offering = someip.find(MY_SERVICE_ID).await?;
+    ///     // BAD: someip dropped without shutdown()
     /// }
     /// ```
     ///
@@ -76,9 +76,9 @@ rustc_lint_defs::declare_lint! {
     ///
     /// ```rust,ignore
     /// async fn good_example() {
-    ///     let runtime = Runtime::new(config).await?;
-    ///     let proxy = runtime.find::<MyService>().await?;
-    ///     runtime.shutdown().await;  // GOOD: explicit shutdown
+    ///     let someip = recentip::configure().start().await?;
+    ///     let offering = someip.find(MY_SERVICE_ID).await?;
+    ///     someip.shutdown().await;  // GOOD: explicit shutdown
     /// }
     /// ```
     pub RUNTIME_SHUTDOWN_REQUIRED,
@@ -158,9 +158,8 @@ impl<'a, 'tcx> RuntimeUsageVisitor<'a, 'tcx> {
                             name
                         ));
                         diag.help(
-                            "call `runtime.shutdown().await` before dropping to ensure pending \
-                             RPC responses are sent. Alternatively, enable the `strict-shutdown` \
-                             feature to panic on drop without shutdown."
+                            "call `.shutdown().await` on it before it is dropped to ensure \
+                             pending RPC responses are sent"
                         );
                     })
                 );

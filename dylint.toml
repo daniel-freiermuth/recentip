@@ -1,4 +1,4 @@
-# dylint configuration for someip-runtime
+# dylint configuration for recentip
 # Run with: cargo dylint --all
 
 [workspace.metadata.dylint]
