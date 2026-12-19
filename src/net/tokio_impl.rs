@@ -151,7 +151,7 @@ impl TcpStream for tokio::net::TcpStream {
         SockRef::from(self).set_tcp_keepalive(&keepalive)
     }
 
-    /// Sets `TCP_NOTSENT_LOWAT` to [`UNSENT_DATA_LIMIT`] where available
+    /// Sets `TCP_NOTSENT_LOWAT` to `UNSENT_DATA_LIMIT` (128 KiB) where available
     /// (Linux, Android): the socket then becomes writable again as soon as
     /// less than half of that is still unsent, so every 64 KiB the peer
     /// consumes show up as progress. Elsewhere the kernel default stays.

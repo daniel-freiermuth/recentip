@@ -36,7 +36,7 @@ Handles (`OfferedService`, `ServiceOffering`) don't perform I/O directly—they 
 | [`config`](crate::config) | Public | Configuration types |
 | [`error`](crate::error) | Public | Error types |
 | [`wire`](crate::wire) | Public | Wire format parsing |
-| [`tcp`](crate::tcp) | Public | TCP framing and connection pooling |
+| `tcp` | Internal | TCP framing and connection pooling |
 
 ## Event Loop Architecture
 
