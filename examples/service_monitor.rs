@@ -137,7 +137,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
             Some(event) = sd_events.recv() => {
-                let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                let timestamp = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
                 match event {
                     SdEvent::ServiceAvailable { service_id, instance_id, major_version, minor_version, ttl, udp_endpoint, tcp_endpoint } => {
                         println!(
